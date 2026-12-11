@@ -1,0 +1,27 @@
+# Build outputs & dependencies
+node_modules/
+dist/
+dist-electron/
+release/
+build/
+.gradle/
+native/vcam-bridge/bin/
+
+# Compiled binaries
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+*.exe
+*.obj
+*.o
+
+# Local configs & IDE files
+local.properties
+.idea/
+.vscode/
+*.iml
+.DS_Store
+Thumbs.db
+*.log
