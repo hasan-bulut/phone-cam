@@ -2,10 +2,15 @@ import { EventEmitter } from 'events';
 import Bonjour, { Browser, Service } from 'bonjour-service';
 import { DiscoveredDevice } from '../sharedTypes';
 
+interface TrackedWifiDevice {
+  serviceKey: string;
+  device: DiscoveredDevice;
+}
+
 export class WifiDiscovery extends EventEmitter {
   private bonjour: Bonjour | null = null;
   private browser: Browser | null = null;
-  private devices = new Map<string, DiscoveredDevice>();
+  private devices = new Map<string, TrackedWifiDevice>();
 
   start() {
     this.stop();
@@ -17,26 +22,36 @@ export class WifiDiscovery extends EventEmitter {
         const ipv4 = (service.addresses || []).find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || service.referer?.address;
         if (!ipv4) return;
         const txt = (service.txt || {}) as Record<string, string>;
-        const id = `wifi:${ipv4}:${service.port}`;
+        const port = service.port || 9876;
+        const id = `wifi:${ipv4}:${port}`;
+        const serviceKey = service.fqdn || service.name || id;
         const dev: DiscoveredDevice = {
           id,
           name: txt.name || service.name || ipv4,
           transport: 'wifi',
           host: ipv4,
-          port: service.port || 9876,
+          port,
           pinRequired: txt.pin === '1',
         };
-        this.devices.set(id, dev);
-        this.emit('devices', Array.from(this.devices.values()));
+        this.devices.set(id, { serviceKey, device: dev });
+        this.emit('devices', this.getDevices());
       });
 
       this.browser.on('down', (service: Service) => {
-        for (const [key, dev] of this.devices.entries()) {
-          if (dev.name === service.name || (service.port && dev.port === service.port)) {
-            this.devices.delete(key);
+        const downKey = service.fqdn || service.name;
+        const downIpv4 = (service.addresses || []).find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || service.referer?.address;
+        let removed = false;
+        for (const [id, entry] of this.devices.entries()) {
+          const matchesKey = Boolean(downKey && entry.serviceKey === downKey);
+          const matchesHost = Boolean(downIpv4 && entry.device.host === downIpv4 && entry.device.port === (service.port || 9876));
+          if (matchesKey || matchesHost) {
+            this.devices.delete(id);
+            removed = true;
           }
         }
-        this.emit('devices', Array.from(this.devices.values()));
+        if (removed) {
+          this.emit('devices', this.getDevices());
+        }
       });
     } catch {
       // mDNS unavailable on some locked-down networks; manual IP always works
@@ -44,7 +59,7 @@ export class WifiDiscovery extends EventEmitter {
   }
 
   getDevices(): DiscoveredDevice[] {
-    return Array.from(this.devices.values());
+    return Array.from(this.devices.values()).map((e) => e.device);
   }
 
   stop() {

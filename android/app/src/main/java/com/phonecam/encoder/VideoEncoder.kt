@@ -47,9 +47,22 @@ class VideoEncoder(
 
     fun start(): Surface {
         val encoder = MediaCodec.createEncoderByType(mimeType)
-        configureWithFallback(encoder)
-        val surface = encoder.createInputSurface()
-        encoder.start()
+        var surface: Surface? = null
+        try {
+            configureWithFallback(encoder)
+            surface = encoder.createInputSurface()
+            encoder.start()
+        } catch (e: Exception) {
+            try {
+                surface?.release()
+            } catch (_: Exception) {
+            }
+            try {
+                encoder.release()
+            } catch (_: Exception) {
+            }
+            throw e
+        }
 
         codec = encoder
         inputSurface = surface
@@ -66,6 +79,7 @@ class VideoEncoder(
         // Attempt 1: Low-latency hardware profile
         val format = createBaseFormat().apply {
             setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                 setInteger(MediaFormat.KEY_LATENCY, 0)
                 setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -78,10 +92,21 @@ class VideoEncoder(
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             return
         } catch (e: Exception) {
-            Log.w(TAG, "Low-latency CBR configure failed, retrying VBR standard format: ${e.message}")
+            Log.w(TAG, "Low-latency CBR configure failed, retrying VBR with operating rate: ${e.message}")
         }
 
-        // Attempt 2: Universal VBR format (works on virtually all OEM encoders)
+        // Attempt 2: VBR with operating rate (keeps 60fps clocks high on Qualcomm/Exynos/MediaTek)
+        val midFormat = createBaseFormat().apply {
+            setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+        }
+        try {
+            encoder.configure(midFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            return
+        } catch (e: Exception) {
+            Log.w(TAG, "Operating-rate configure failed, retrying universal VBR: ${e.message}")
+        }
+
+        // Attempt 3: Universal VBR format (works on virtually all OEM encoders)
         val fallbackFormat = createBaseFormat()
         encoder.configure(fallbackFormat, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
     }

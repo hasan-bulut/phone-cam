@@ -6,6 +6,7 @@ release/
 build/
 .gradle/
 native/vcam-bridge/bin/
+native/phonecam-dshow/bin/
 
 # Compiled binaries
 *.apk
@@ -14,6 +15,7 @@ native/vcam-bridge/bin/
 *.dex
 *.class
 *.exe
+*.dll
 *.obj
 *.o
 

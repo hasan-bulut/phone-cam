@@ -5,6 +5,7 @@ import {
   ConnectionStatus,
   DeviceCapabilities,
   DiscoveredDevice,
+  QrPairingInfo,
   RecordingStatus,
   TelemetryData,
   VirtualCamStatus,
@@ -13,6 +14,11 @@ import {
 export interface PhoneCamApi {
   getDevices: () => Promise<DiscoveredDevice[]>;
   refreshDevices: () => Promise<DiscoveredDevice[]>;
+  getQrPairingInfo: () => Promise<QrPairingInfo>;
+  setQrIp: (ip: string) => Promise<QrPairingInfo>;
+  regenerateQrToken: () => Promise<QrPairingInfo>;
+  allowQrFirewall: () => Promise<{ ok: boolean; error?: string }>;
+  openExternalUrl: (url: string) => Promise<void>;
   connectUsb: (serial: string, pin?: string) => Promise<{ ok: boolean; error?: string }>;
   connectWifi: (host: string, port: number, pin?: string) => Promise<{ ok: boolean; error?: string }>;
   submitPin: (pin: string) => Promise<void>;
@@ -23,18 +29,20 @@ export interface PhoneCamApi {
   tapFocus: (x: number, y: number) => Promise<void>;
   requestKeyframe: () => Promise<void>;
 
-  // Virtual camera
+  // Virtual camera & standalone driver
   getVcamStatus: () => Promise<VirtualCamStatus>;
   startVcam: (opts: {
     width: number;
     height: number;
     fps: number;
-    backend?: 'obs' | 'unity';
+    backend?: 'phonecam' | 'obs' | 'unity';
     mirrorH?: boolean;
     mirrorV?: boolean;
     rotation?: number;
   }) => Promise<VirtualCamStatus>;
   stopVcam: () => Promise<VirtualCamStatus>;
+  installPhoneCamDriver: () => Promise<{ ok: boolean; error?: string; status: VirtualCamStatus }>;
+  uninstallPhoneCamDriver: () => Promise<{ ok: boolean; error?: string; status: VirtualCamStatus }>;
 
   // Recording & Snapshot
   getRecordingStatus: () => Promise<RecordingStatus>;
@@ -48,7 +56,7 @@ export interface PhoneCamApi {
   savePreset: (name: string, settings: Partial<CameraSettings>) => Promise<CameraPreset[]>;
   deletePreset: (id: string) => Promise<CameraPreset[]>;
 
-  // Demo / Simulator mode for testing without a phone connected
+  // Demo / Simulator mode
   loadDemoProfile: (profile: 'flagship' | 'midrange') => Promise<void>;
 
   // Event listeners
@@ -73,6 +81,11 @@ function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
 const api: PhoneCamApi = {
   getDevices: () => ipcRenderer.invoke('devices:get'),
   refreshDevices: () => ipcRenderer.invoke('devices:refresh'),
+  getQrPairingInfo: () => ipcRenderer.invoke('qr:getInfo'),
+  setQrIp: (ip) => ipcRenderer.invoke('qr:setIp', ip),
+  regenerateQrToken: () => ipcRenderer.invoke('qr:regenerate'),
+  allowQrFirewall: () => ipcRenderer.invoke('qr:allowFirewall'),
+  openExternalUrl: (url) => ipcRenderer.invoke('external:openUrl', url),
   connectUsb: (serial, pin) => ipcRenderer.invoke('connect:usb', { serial, pin }),
   connectWifi: (host, port, pin) => ipcRenderer.invoke('connect:wifi', { host, port, pin }),
   submitPin: (pin) => ipcRenderer.invoke('connect:pin', pin),
@@ -86,6 +99,8 @@ const api: PhoneCamApi = {
   getVcamStatus: () => ipcRenderer.invoke('vcam:status'),
   startVcam: (opts) => ipcRenderer.invoke('vcam:start', opts),
   stopVcam: () => ipcRenderer.invoke('vcam:stop'),
+  installPhoneCamDriver: () => ipcRenderer.invoke('vcam:installDriver'),
+  uninstallPhoneCamDriver: () => ipcRenderer.invoke('vcam:uninstallDriver'),
 
   getRecordingStatus: () => ipcRenderer.invoke('rec:status'),
   startRecording: () => ipcRenderer.invoke('rec:start'),

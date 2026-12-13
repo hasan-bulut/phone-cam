@@ -26,31 +26,50 @@ class AudioStreamer(
 
     @SuppressLint("MissingPermission")
     fun start(): Boolean {
-        val channelConfig = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
-        val bytesPerFrame = 2 * channels
-        val chunkBytes = (SAMPLE_RATE * CHUNK_MS / 1000) * bytesPerFrame
-        val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
-        if (minBuf <= 0) {
-            Log.e(TAG, "AudioRecord.getMinBufferSize failed: $minBuf")
-            return false
-        }
-        val bufferSize = maxOf(minBuf * 2, chunkBytes * 4)
+        val requestedSource = resolveAudioSource(sourceKey)
+        val requestedCh = if (channels == 2) 2 else 1
 
-        val audioSource = resolveAudioSource(sourceKey)
-        val rec = try {
-            createRecorder(audioSource, channelConfig, bufferSize)
-        } catch (e: Exception) {
-            Log.w(TAG, "Audio source $sourceKey failed (${e.message}), falling back to MIC")
-            try {
-                createRecorder(MediaRecorder.AudioSource.MIC, channelConfig, bufferSize)
-            } catch (e2: Exception) {
-                Log.e(TAG, "Fallback AudioRecord MIC failed: ${e2.message}")
-                return false
+        // Universal fallback chain: requested source/channels -> MIC/requested -> MIC/mono
+        val attempts = buildList {
+            add(requestedSource to requestedCh)
+            if (requestedSource != MediaRecorder.AudioSource.MIC) {
+                add(MediaRecorder.AudioSource.MIC to requestedCh)
+            }
+            if (requestedCh != 1) {
+                add(MediaRecorder.AudioSource.MIC to 1)
             }
         }
 
-        if (rec.state != AudioRecord.STATE_INITIALIZED) {
-            rec.release()
+        var chosenRec: AudioRecord? = null
+        var activeCh = 1
+        var activeChunkBytes = (SAMPLE_RATE * CHUNK_MS / 1000) * 2
+
+        for ((src, ch) in attempts) {
+            val channelConfig = if (ch == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
+            val chunkBytes = (SAMPLE_RATE * CHUNK_MS / 1000) * 2 * ch
+            val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, channelConfig, AudioFormat.ENCODING_PCM_16BIT)
+            if (minBuf <= 0) continue
+            val bufferSize = maxOf(minBuf * 2, chunkBytes * 4)
+
+            val rec = try {
+                createRecorder(src, channelConfig, bufferSize)
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioRecord attempt (src=$src, ch=$ch) threw: ${e.message}")
+                null
+            }
+            if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
+                chosenRec = rec
+                activeCh = ch
+                activeChunkBytes = chunkBytes
+                break
+            } else {
+                try { rec?.release() } catch (_: Exception) {}
+                Log.w(TAG, "AudioRecord attempt (src=$src, ch=$ch) uninitialized, trying fallback")
+            }
+        }
+
+        val rec = chosenRec ?: run {
+            Log.e(TAG, "All AudioRecord initialization attempts failed")
             return false
         }
 
@@ -58,10 +77,10 @@ class AudioStreamer(
         running.set(true)
         rec.startRecording()
 
-        val flags: Byte = if (channels == 2) AudioFlags.STEREO else 0
+        val flags: Byte = if (activeCh == 2) AudioFlags.STEREO else 0
 
         worker = Thread({
-            val buf = ByteArray(chunkBytes)
+            val buf = ByteArray(activeChunkBytes)
             while (running.get()) {
                 val read = rec.read(buf, 0, buf.size)
                 if (read > 0) {

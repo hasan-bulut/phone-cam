@@ -3,7 +3,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 export interface AudioOutputDevice {
   deviceId: string;
   label: string;
+  isVirtualCable?: boolean;
 }
+
+const VIRTUAL_CABLE_PATTERN =
+  /cable input|vb-audio|voicemeeter.*input|virtual audio cable|line 1 \(virtual/i;
 
 export function useAudioPlayer() {
   const ctxRef = useRef<AudioContext | null>(null);
@@ -11,6 +15,8 @@ export function useAudioPlayer() {
   const nextPlayTimeRef = useRef(0);
   const enabledRef = useRef(false);
   const gainRef = useRef(1.0);
+  const lastVuEmitRef = useRef(0);
+  const lastVuValueRef = useRef(0);
 
   const [monitorEnabled, setMonitorEnabled] = useState(false);
   const [gain, setGain] = useState(1.0);
@@ -21,12 +27,16 @@ export function useAudioPlayer() {
   const refreshOutputDevices = useCallback(async () => {
     try {
       const all = await navigator.mediaDevices.enumerateDevices();
-      const outs = all
+      const outs: AudioOutputDevice[] = all
         .filter((d) => d.kind === 'audiooutput')
-        .map((d, idx) => ({
-          deviceId: d.deviceId,
-          label: d.label || (d.deviceId === 'default' ? 'System Default' : `Audio Output ${idx + 1}`),
-        }));
+        .map((d, idx) => {
+          const label = d.label || (d.deviceId === 'default' ? 'System Default' : `Audio Output ${idx + 1}`);
+          return {
+            deviceId: d.deviceId,
+            label,
+            isVirtualCable: VIRTUAL_CABLE_PATTERN.test(label),
+          };
+        });
       setOutputDevices(outs);
     } catch {
       // ignore
@@ -98,14 +108,22 @@ export function useAudioPlayer() {
 
     const view = new DataView(pkt.data.buffer, pkt.data.byteOffset, pkt.data.byteLength);
 
-    // Compute live VU level even when PC speaker monitoring is muted
-    let sumSq = 0;
-    for (let i = 0; i < totalSamples; i += 4) {
-      const sample = view.getInt16(i * 2, true) / 32768;
-      sumSq += sample * sample;
+    // Throttle VU meter state updates to ~15fps to avoid 50fps React re-render storms
+    const nowMs = performance.now();
+    if (nowMs - lastVuEmitRef.current >= 65) {
+      lastVuEmitRef.current = nowMs;
+      let sumSq = 0;
+      for (let i = 0; i < totalSamples; i += 4) {
+        const sample = view.getInt16(i * 2, true) / 32768;
+        sumSq += sample * sample;
+      }
+      const rms = Math.sqrt(sumSq / Math.max(1, totalSamples / 4));
+      const nextVu = Math.min(100, Math.round(rms * 240));
+      if (nextVu !== lastVuValueRef.current) {
+        lastVuValueRef.current = nextVu;
+        setVuLevel(nextVu);
+      }
     }
-    const rms = Math.sqrt(sumSq / Math.max(1, totalSamples / 4));
-    setVuLevel(Math.min(100, Math.round(rms * 240)));
 
     if (!enabledRef.current) return;
 
@@ -140,13 +158,35 @@ export function useAudioPlayer() {
     };
   }, []);
 
+  const detectedVirtualCable =
+    outputDevices.find((d) => d.isVirtualCable) || null;
+
+  const activateVirtualCable = useCallback(async () => {
+    const cable = outputDevices.find((d) => d.isVirtualCable);
+    if (!cable) return false;
+    await selectOutputDevice(cable.deviceId);
+    enabledRef.current = true;
+    setMonitorEnabled(true);
+    const ctx = ensureContext();
+    nextPlayTimeRef.current = ctx.currentTime + 0.03;
+    return true;
+  }, [outputDevices, selectOutputDevice, ensureContext]);
+
+  const resetVu = useCallback(() => {
+    lastVuValueRef.current = 0;
+    setVuLevel(0);
+  }, []);
+
   return {
     monitorEnabled,
     toggleMonitor,
     gain,
     updateGain,
     vuLevel,
+    resetVu,
     outputDevices,
+    detectedVirtualCable,
+    activateVirtualCable,
     selectedDeviceId,
     selectOutputDevice,
     refreshOutputDevices,

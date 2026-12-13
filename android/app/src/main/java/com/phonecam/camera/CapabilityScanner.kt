@@ -4,6 +4,8 @@ import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
+import android.hardware.camera2.CaptureRequest
+import android.media.CamcorderProfile
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
@@ -44,6 +46,7 @@ class CapabilityScanner(private val context: Context) {
     private data class CodecSupport(
         val mime: String,
         val key: String,
+        val encoderName: String,
         val videoCaps: MediaCodecInfo.VideoCapabilities
     )
 
@@ -82,7 +85,7 @@ class CapabilityScanner(private val context: Context) {
                 if (!hasBackwardCompat) continue
 
                 val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: continue
-                val videoProfiles = buildVideoProfiles(chars, streamMap, encoders)
+                val videoProfiles = buildVideoProfiles(id, chars, streamMap, encoders)
                 if (videoProfiles.isEmpty()) continue
 
                 val isLogical = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -171,8 +174,10 @@ class CapabilityScanner(private val context: Context) {
         )
 
         for ((mime, key) in targets) {
-            var bestCaps: MediaCodecInfo.VideoCapabilities? = null
-            var fallbackCaps: MediaCodecInfo.VideoCapabilities? = null
+            var bestHw: CodecSupport? = null
+            var bestHwScore = -1.0
+            var bestSw: CodecSupport? = null
+            var bestSwScore = -1.0
 
             for (info in codecList.codecInfos) {
                 if (!info.isEncoder) continue
@@ -184,6 +189,16 @@ class CapabilityScanner(private val context: Context) {
                     null
                 } ?: continue
 
+                // Score encoder by max supported pixel-rate (prefers 4K60 primary HW encoder over auxiliary 1080p30 encoder)
+                val maxW = caps.supportedWidths.upper.toDouble()
+                val maxH = caps.supportedHeights.upper.toDouble()
+                val maxRateAt1080 = try {
+                    caps.getSupportedFrameRatesFor(1920, 1080).upper.toDouble()
+                } catch (_: Exception) {
+                    30.0
+                }
+                val score = maxW * maxH + maxRateAt1080 * 1_000_000.0
+
                 val isHw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     info.isHardwareAccelerated
                 } else {
@@ -191,38 +206,98 @@ class CapabilityScanner(private val context: Context) {
                     !lower.startsWith("omx.google.") && !lower.startsWith("c2.android.") && !lower.contains("sw")
                 }
 
+                val candidate = CodecSupport(mime, key, info.name, caps)
                 if (isHw) {
-                    bestCaps = caps
-                    break
-                } else if (fallbackCaps == null) {
-                    fallbackCaps = caps
+                    if (score > bestHwScore) {
+                        bestHwScore = score
+                        bestHw = candidate
+                    }
+                } else {
+                    if (score > bestSwScore) {
+                        bestSwScore = score
+                        bestSw = candidate
+                    }
                 }
             }
 
-            val chosen = bestCaps ?: fallbackCaps
+            val chosen = bestHw ?: bestSw
             if (chosen != null) {
-                result.add(CodecSupport(mime, key, chosen))
+                result.add(chosen)
+            }
+        }
+        return result
+    }
+
+    private fun discoverCamcorderMaxFpsBySize(cameraId: String): Map<Pair<Int, Int>, Int> {
+        val result = mutableMapOf<Pair<Int, Int>, Int>()
+        val qualities = listOf(
+            CamcorderProfile.QUALITY_2160P,
+            CamcorderProfile.QUALITY_1080P,
+            CamcorderProfile.QUALITY_720P,
+            CamcorderProfile.QUALITY_480P,
+            CamcorderProfile.QUALITY_HIGH_SPEED_2160P,
+            CamcorderProfile.QUALITY_HIGH_SPEED_1080P,
+            CamcorderProfile.QUALITY_HIGH_SPEED_720P,
+            CamcorderProfile.QUALITY_HIGH_SPEED_480P
+        )
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            for (q in qualities) {
+                try {
+                    val ep = CamcorderProfile.getAll(cameraId, q) ?: continue
+                    for (vp in ep.videoProfiles) {
+                        if (vp == null) continue
+                        val key = vp.width to vp.height
+                        val prev = result[key] ?: 0
+                        if (vp.frameRate > prev) result[key] = vp.frameRate
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        val intId = cameraId.toIntOrNull()
+        if (intId != null) {
+            for (q in qualities) {
+                try {
+                    if (CamcorderProfile.hasProfile(intId, q)) {
+                        @Suppress("DEPRECATION")
+                        val cp = CamcorderProfile.get(intId, q)
+                        val key = cp.videoFrameWidth to cp.videoFrameHeight
+                        val prev = result[key] ?: 0
+                        if (cp.videoFrameRate > prev) result[key] = cp.videoFrameRate
+                    }
+                } catch (_: Exception) {
+                }
             }
         }
         return result
     }
 
     private fun buildVideoProfiles(
+        cameraId: String,
         chars: CameraCharacteristics,
         streamMap: android.hardware.camera2.params.StreamConfigurationMap,
         encoders: List<CodecSupport>
     ): List<VideoProfile> {
         val outputSizes = streamMap.getOutputSizes(MediaCodec::class.java)?.toList() ?: return emptyList()
+        val highSpeedSizes = try {
+            streamMap.highSpeedVideoSizes?.toList() ?: emptyList()
+        } catch (_: Exception) {
+            emptyList()
+        }
         val aeRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.toList() ?: emptyList()
+        val camcorderFpsMap = discoverCamcorderMaxFpsBySize(cameraId)
+        val aeMaxFps = aeRanges.maxOfOrNull { it.upper } ?: 30
 
-        // Determine candidate sizes: prefer standard resolutions present in camera outputSizes,
-        // plus fallback to largest 16:9 sizes if device uses non-standard sizes.
+        // Combine standard sizes found in MediaCodec outputs OR high-speed video sizes
+        val allCameraSizes = (outputSizes + highSpeedSizes).distinctBy { it.width to it.height }
         val matchedSizes = STANDARD_RESOLUTIONS.filter { std ->
-            outputSizes.any { it.width == std.width && it.height == std.height }
+            allCameraSizes.any { it.width == std.width && it.height == std.height }
         }.toMutableList()
 
         if (matchedSizes.isEmpty()) {
-            outputSizes
+            allCameraSizes
                 .filter { it.width >= 640 && it.height >= 360 && it.width <= 3840 && it.width >= it.height }
                 .sortedByDescending { it.width * it.height }
                 .take(5)
@@ -240,33 +315,56 @@ class CapabilityScanner(private val context: Context) {
             val sensorMaxFps = if (minFrameDurationNs > 0L) {
                 (1_000_000_000.0 / minFrameDurationNs).roundToInt()
             } else {
-                aeRanges.maxOfOrNull { it.upper } ?: 30
+                aeMaxFps
             }
 
-            // Check which FPS values the camera AE ranges + sensor duration support
+            // Collect high-speed FPS ranges specifically available for this size
+            val hsMaxFps = try {
+                if (highSpeedSizes.any { it.width == size.width && it.height == size.height }) {
+                    streamMap.getHighSpeedVideoFpsRangesFor(size)?.maxOfOrNull { it.upper } ?: 0
+                } else 0
+            } catch (_: Exception) {
+                0
+            }
+
+            // CamcorderProfile / EncoderProfiles OEM-verified FPS (many Samsung/Xiaomi/OnePlus phones advertise 60fps here!)
+            val camcorderMaxFps = camcorderFpsMap[size.width to size.height] ?: 0
+
+            // Effective max FPS from all hardware indicators (don't let conservative 33ms minFrameDuration hide real 60fps!)
+            val effectiveMaxFps = maxOf(sensorMaxFps, hsMaxFps, camcorderMaxFps)
+
             val cameraFpsList = TARGET_FPS_CANDIDATES.filter { fps ->
-                val withinSensor = fps <= sensorMaxFps + 1
-                val supportedByAe = aeRanges.any { range ->
-                    range.upper >= fps && (range.lower == fps || range.lower <= fps)
-                }
-                withinSensor && supportedByAe
+                val explicitAe = aeRanges.any { it.upper >= fps } && (sensorMaxFps >= fps - 1 || camcorderMaxFps >= fps || fps <= 60)
+                val viaHighSpeed = hsMaxFps >= fps
+                val viaCamcorder = camcorderMaxFps >= fps
+                val viaSensor = fps <= effectiveMaxFps + 1 && (aeMaxFps >= fps || hsMaxFps >= fps || camcorderMaxFps >= fps)
+                explicitAe || viaHighSpeed || viaCamcorder || viaSensor
             }.ifEmpty { listOf(30) }
 
-            // Intersect with real MediaCodec encoder VideoCapabilities
+            // Intersect with real MediaCodec encoder VideoCapabilities per codec (with 59.94fps tolerance)
             val validFpsSet = linkedSetOf<Int>()
             val validCodecsSet = linkedSetOf<String>()
+            val fpsByCodec = linkedMapOf<String, List<Int>>()
 
             for (enc in encoders) {
                 val encSupportedFps = cameraFpsList.filter { fps ->
                     try {
-                        enc.videoCaps.areSizeAndRateSupported(size.width, size.height, fps.toDouble())
+                        if (enc.videoCaps.areSizeAndRateSupported(size.width, size.height, fps.toDouble())) {
+                            true
+                        } else if (enc.videoCaps.isSizeSupported(size.width, size.height)) {
+                            val maxRate = enc.videoCaps.getSupportedFrameRatesFor(size.width, size.height).upper
+                            maxRate >= fps - 0.5
+                        } else {
+                            false
+                        }
                     } catch (_: Exception) {
                         enc.videoCaps.isSizeSupported(size.width, size.height) && fps <= 30
                     }
-                }
+                }.sorted()
                 if (encSupportedFps.isNotEmpty()) {
                     validCodecsSet.add(enc.key)
                     validFpsSet.addAll(encSupportedFps)
+                    fpsByCodec[enc.key] = encSupportedFps
                 }
             }
 
@@ -276,7 +374,8 @@ class CapabilityScanner(private val context: Context) {
                         width = size.width,
                         height = size.height,
                         fpsList = validFpsSet.sorted(),
-                        codecs = validCodecsSet.toList()
+                        codecs = validCodecsSet.toList(),
+                        fpsByCodec = fpsByCodec
                     )
                 )
             }
@@ -457,17 +556,29 @@ class CapabilityScanner(private val context: Context) {
         val available = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) ?: false
         var strengthSupported = false
         var maxStrength = 1
-        if (available && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val max = chars.get(CameraCharacteristics.FLASH_INFO_STRENGTH_MAXIMUM_LEVEL) ?: 1
-            if (max > 1) {
+        var defaultStrength = 1
+        // IMPORTANT: FLASH_INFO_STRENGTH_MAXIMUM_LEVEL (API 33) is ONLY for out-of-session
+        // CameraManager.turnOnTorchWithStrengthLevel(). In-session Camera2 torch dimming requires
+        // API 35+ FLASH_TORCH_STRENGTH_MAX_LEVEL > 1 AND CaptureRequest.FLASH_STRENGTH_LEVEL support.
+        if (available && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            val hasRequestKey = try {
+                chars.availableCaptureRequestKeys.any { it.name == CaptureRequest.FLASH_STRENGTH_LEVEL.name }
+            } catch (_: Exception) {
+                false
+            }
+            val torchMax = chars.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_MAX_LEVEL) ?: 1
+            val torchDefault = chars.get(CameraCharacteristics.FLASH_TORCH_STRENGTH_DEFAULT_LEVEL) ?: 1
+            if (hasRequestKey && torchMax > 1) {
                 strengthSupported = true
-                maxStrength = max
+                maxStrength = torchMax
+                defaultStrength = torchDefault.coerceIn(1, torchMax)
             }
         }
         return FlashCapability(
             supported = available,
             strengthControlSupported = strengthSupported,
-            maxStrength = maxStrength
+            maxStrength = maxStrength,
+            defaultStrength = defaultStrength
         )
     }
 

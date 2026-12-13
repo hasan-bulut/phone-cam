@@ -44,6 +44,11 @@ export class RecorderManager extends EventEmitter {
     return { ...this.status };
   }
 
+  resetStreamState() {
+    this.cachedConfigNal = null;
+    this.waitingForKeyframe = true;
+  }
+
   startRecording(opts: { fps: number; codec: 'h264' | 'hevc' }): RecordingStatus {
     if (this.status.recording) return this.getStatus();
 
@@ -58,7 +63,7 @@ export class RecorderManager extends EventEmitter {
       '-f', opts.codec === 'hevc' ? 'hevc' : 'h264',
       '-i', 'pipe:0',
       '-c:v', 'copy',
-      '-movflags', '+faststart+frag_keyframe+empty_moov',
+      '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
       '-y',
       outPath,
     ];
@@ -67,6 +72,15 @@ export class RecorderManager extends EventEmitter {
       const proc = spawn(this.resolveFfmpeg(), args, {
         windowsHide: true,
         stdio: ['pipe', 'ignore', 'pipe'],
+      });
+
+      proc.stdin?.on('error', () => {});
+
+      proc.on('error', (err) => {
+        if (this.ffmpegProc === proc) {
+          this.status.error = `FFmpeg başlatılamadı: ${err.message}`;
+          this.cleanupState(this.status.error);
+        }
       });
 
       proc.stderr?.on('data', (d) => {
@@ -90,10 +104,6 @@ export class RecorderManager extends EventEmitter {
         sizeBytes: 0,
         error: undefined,
       };
-
-      if (this.cachedConfigNal && proc.stdin?.writable) {
-        proc.stdin.write(this.cachedConfigNal);
-      }
 
       this.statusTimer = setInterval(() => {
         if (!this.status.recording) return;
@@ -139,14 +149,20 @@ export class RecorderManager extends EventEmitter {
 
     if (this.waitingForKeyframe) {
       if (isConfig) {
-        this.ffmpegProc.stdin.write(data);
+        // Already cached above; written once right before the first IDR keyframe
         return;
       }
       if (!isKey) return;
-      if (this.cachedConfigNal) {
-        this.ffmpegProc.stdin.write(this.cachedConfigNal);
+      try {
+        if (this.cachedConfigNal) {
+          this.ffmpegProc.stdin.write(this.cachedConfigNal);
+        }
+        this.ffmpegProc.stdin.write(data);
+        this.waitingForKeyframe = false;
+      } catch {
+        // ignore
       }
-      this.waitingForKeyframe = false;
+      return;
     }
 
     try {
@@ -201,7 +217,7 @@ export class RecorderManager extends EventEmitter {
     return outPath;
   }
 
-  private cleanupState() {
+  private cleanupState(errorMessage?: string) {
     if (this.statusTimer) {
       clearInterval(this.statusTimer);
       this.statusTimer = null;
@@ -222,6 +238,7 @@ export class RecorderManager extends EventEmitter {
       filePath: finalPath,
       durationSec: this.status.durationSec,
       sizeBytes: finalSize,
+      error: errorMessage,
     };
     this.emit('status', this.getStatus());
   }

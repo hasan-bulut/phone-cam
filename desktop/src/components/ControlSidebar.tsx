@@ -1,6 +1,9 @@
 import React, { useState } from 'react';
 import {
   Bookmark,
+  CheckCircle2,
+  Download,
+  ExternalLink,
   Flashlight,
   FlipHorizontal2,
   FlipVertical2,
@@ -15,6 +18,7 @@ import {
   Sparkles,
   Trash2,
   Video,
+  VideoOff,
   Volume2,
 } from 'lucide-react';
 import {
@@ -44,13 +48,19 @@ interface ControlSidebarProps {
   onUpdateAudioGain: (v: number) => void;
   audioVuLevel: number;
   audioOutputDevices: AudioOutputDevice[];
+  detectedVirtualCable: AudioOutputDevice | null;
+  onActivateVirtualCable: () => void;
   selectedAudioDeviceId: string;
   onSelectAudioDevice: (id: string) => void;
-  // Virtual cam
+  onOpenVbCableDownload: () => void;
+  // Virtual cam & standalone driver
   vcamStatus: VirtualCamStatus;
-  vcamTarget: { width: number; height: number; fps: number; backend: 'obs' | 'unity' };
-  onChangeVcamTarget: (next: { width: number; height: number; fps: number; backend: 'obs' | 'unity' }) => void;
+  vcamTarget: { width: number; height: number; fps: number; backend: 'phonecam' | 'obs' | 'unity' };
+  onChangeVcamTarget: (next: { width: number; height: number; fps: number; backend: 'phonecam' | 'obs' | 'unity' }) => void;
   onToggleVcam: () => void;
+  installingDriver: boolean;
+  onInstallDriver: () => void;
+  onUninstallDriver: () => void;
   onOpenMediaFolder: () => void;
 }
 
@@ -86,12 +96,18 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
   onUpdateAudioGain,
   audioVuLevel,
   audioOutputDevices,
+  detectedVirtualCable,
+  onActivateVirtualCable,
   selectedAudioDeviceId,
   onSelectAudioDevice,
+  onOpenVbCableDownload,
   vcamStatus,
   vcamTarget,
   onChangeVcamTarget,
   onToggleVcam,
+  installingDriver,
+  onInstallDriver,
+  onUninstallDriver,
   onOpenMediaFolder,
 }) => {
   const t = translations[lang];
@@ -102,19 +118,34 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
     activeCamera.videoProfiles.find((p) => p.width === settings.width && p.height === settings.height) ||
     activeCamera.videoProfiles[0];
 
+  const getFpsListForCodec = (prof: typeof currentProfile, codec: string): number[] => {
+    if (!prof) return [30];
+    const perCodec = prof.fpsByCodec?.[codec];
+    return perCodec && perCodec.length > 0 ? perCodec : prof.fpsList;
+  };
+
+  const activeCodecFpsList = getFpsListForCodec(currentProfile, settings.codec);
+
+  const formatMaxResShort = (prof?: { width: number; height: number }) => {
+    if (!prof) return '—';
+    if (prof.width >= 3840) return '4K';
+    if (prof.width >= 2560) return '2K';
+    return `${prof.height}p`;
+  };
+
   const handleCameraSwitch = (cameraId: string) => {
     const cam = capabilities.cameras.find((c) => c.id === cameraId);
     if (!cam) return;
-    // Automatically pick the closest supported resolution/fps/codec on the target lens
     const matchedProfile =
       cam.videoProfiles.find((p) => p.width === settings.width && p.height === settings.height) ||
       cam.videoProfiles[0];
-    const nextFps = matchedProfile?.fpsList.includes(settings.fps)
-      ? settings.fps
-      : matchedProfile?.fpsList[matchedProfile.fpsList.length - 1] || 30;
     const nextCodec = matchedProfile?.codecs.includes(settings.codec)
       ? settings.codec
       : matchedProfile?.codecs[0] || 'h264';
+    const codecFps = getFpsListForCodec(matchedProfile, nextCodec);
+    const nextFps = codecFps.includes(settings.fps)
+      ? settings.fps
+      : codecFps[codecFps.length - 1] || 30;
 
     onUpdateParams({
       cameraId: cam.id,
@@ -123,7 +154,18 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
       fps: nextFps,
       codec: nextCodec,
       zoom: Math.max(cam.zoom.min, Math.min(cam.zoom.max, 1.0)),
+      focusMode: settings.focusMode === 'manual' && cam.focus.manualSupported ? 'manual' : 'auto',
+      afLock: cam.focus.autoSupported ? settings.afLock : false,
+      exposureMode: settings.exposureMode === 'manual' && cam.exposure.manualSupported ? 'manual' : 'auto',
+      evCompensation: cam.exposure.compensationSupported
+        ? Math.max(cam.exposure.evMin, Math.min(cam.exposure.evMax, settings.evCompensation))
+        : 0,
+      aeLock: cam.exposure.aeLockSupported ? settings.aeLock : false,
+      awbMode: cam.whiteBalance.modes.includes(settings.awbMode)
+        ? settings.awbMode
+        : cam.whiteBalance.modes[0] || 'auto',
       torchEnabled: false,
+      torchStrength: cam.flash.defaultStrength || 1,
       oisEnabled: cam.stabilization.oisSupported ? settings.oisEnabled : false,
       eisEnabled: cam.stabilization.eisSupported ? settings.eisEnabled : false,
     });
@@ -133,12 +175,21 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
     const [w, h] = val.split('x').map(Number);
     const prof = activeCamera.videoProfiles.find((p) => p.width === w && p.height === h);
     if (!prof) return;
-    const nextFps = prof.fpsList.includes(settings.fps)
-      ? settings.fps
-      : prof.fpsList[prof.fpsList.length - 1] || 30;
     const nextCodec = prof.codecs.includes(settings.codec) ? settings.codec : prof.codecs[0] || 'h264';
+    const codecFps = getFpsListForCodec(prof, nextCodec);
+    const nextFps = codecFps.includes(settings.fps)
+      ? settings.fps
+      : codecFps[codecFps.length - 1] || 30;
     const suggestedBitrate = w >= 3840 ? Math.max(settings.bitrateMbps, 35) : settings.bitrateMbps;
     onUpdateParams({ width: w, height: h, fps: nextFps, codec: nextCodec, bitrateMbps: suggestedBitrate });
+  };
+
+  const handleCodecChange = (codec: string) => {
+    const codecFps = getFpsListForCodec(currentProfile, codec);
+    const nextFps = codecFps.includes(settings.fps)
+      ? settings.fps
+      : codecFps[codecFps.length - 1] || 30;
+    onUpdateParams({ codec, fps: nextFps });
   };
 
   const validShutters = SHUTTER_PRESETS_NS.filter(
@@ -177,6 +228,22 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
         {/* ==================== TAB 1: VIDEO & LENS ==================== */}
         {tab === 'video' && (
           <>
+            {/* Independent Camera On/Off (enables Audio-Only Mic Mode) */}
+            <Section title={t.cameraTransmission}>
+              <ToggleRow
+                label={settings.videoEnabled ? t.cameraOn : t.cameraOff}
+                checked={settings.videoEnabled}
+                onChange={(v) => onUpdateParams({ videoEnabled: v })}
+                icon={
+                  settings.videoEnabled ? (
+                    <Video className="w-4 h-4 text-emerald-400" />
+                  ) : (
+                    <VideoOff className="w-4 h-4 text-rose-400" />
+                  )
+                }
+              />
+            </Section>
+
             {/* Camera / Lens Selector */}
             <Section title={t.lens} badge={activeCamera.hardwareLevel}>
               <div className="grid grid-cols-1 gap-1.5">
@@ -192,7 +259,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                   >
                     <span className="truncate">{cam.label}</span>
                     <span className="text-[10px] font-mono text-slate-400 ml-2 shrink-0">
-                      {cam.videoProfiles[0]?.width}p · {cam.zoom.max.toFixed(0)}x
+                      {formatMaxResShort(cam.videoProfiles[0])} · {cam.zoom.max.toFixed(0)}x
                     </span>
                   </button>
                 ))}
@@ -221,7 +288,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                 <div>
                   <label className="text-[11px] text-slate-400 block mb-1">{t.fps}</label>
                   <div className="flex flex-wrap gap-1">
-                    {(currentProfile?.fpsList || [30]).map((fps) => (
+                    {activeCodecFpsList.map((fps) => (
                       <button
                         key={fps}
                         onClick={() => onUpdateParams({ fps })}
@@ -243,7 +310,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                     {(currentProfile?.codecs || ['h264']).map((codec) => (
                       <button
                         key={codec}
-                        onClick={() => onUpdateParams({ codec })}
+                        onClick={() => handleCodecChange(codec)}
                         className={`flex-1 py-1.5 rounded-md text-xs font-mono font-semibold uppercase border transition ${
                           settings.codec === codec
                             ? 'bg-sky-500 text-slate-950 border-sky-400'
@@ -676,7 +743,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
             {/* Phone Mic Capture */}
             <Section title={t.audioStream}>
               <ToggleRow
-                label={settings.audioEnabled ? 'Mikrofon Aktif' : 'Mikrofon Kapalı'}
+                label={settings.audioEnabled ? t.micActive : t.micOff}
                 checked={settings.audioEnabled}
                 onChange={(v) => onUpdateParams({ audioEnabled: v })}
                 icon={settings.audioEnabled ? <Mic className="w-4 h-4 text-emerald-400" /> : <MicOff className="w-4 h-4 text-slate-500" />}
@@ -772,8 +839,68 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                   />
                 </div>
 
-                <div className="text-[11px] text-slate-400 bg-sky-500/10 border border-sky-500/20 rounded-lg p-2.5 leading-relaxed">
-                  {t.virtualMicTip}
+                {detectedVirtualCable ? (
+                  <div className="p-2.5 rounded-lg bg-emerald-500/10 border border-emerald-500/30 space-y-2">
+                    <div className="text-[11px] text-emerald-200 leading-relaxed">
+                      <span className="font-semibold">{t.virtualCableFound}:</span> {detectedVirtualCable.label}
+                    </div>
+                    {(!audioMonitorEnabled || selectedAudioDeviceId !== detectedVirtualCable.deviceId) && (
+                      <button
+                        onClick={onActivateVirtualCable}
+                        className="w-full h-8 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5"
+                      >
+                        <Mic className="w-3.5 h-3.5" />
+                        <span>{t.activateVirtualCable}</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-300 bg-sky-500/10 border border-sky-500/20 rounded-lg p-2.5 space-y-2 leading-relaxed">
+                    <div>{t.virtualMicTip}</div>
+                    <button
+                      onClick={onOpenVbCableDownload}
+                      className="w-full h-8 rounded-lg bg-[#182133] hover:bg-[#22304a] border border-sky-500/30 text-sky-300 text-xs font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      <span>{t.downloadVbCable}</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            </Section>
+
+            {/* Standalone PhoneCam Device Driver Card */}
+            <Section title={t.driverCardTitle}>
+              <div className="p-3 rounded-xl bg-[#182133] border border-[#243047] space-y-2.5">
+                <div className="flex items-start gap-2 text-xs">
+                  <CheckCircle2
+                    className={`w-4 h-4 shrink-0 mt-0.5 ${
+                      vcamStatus.phonecamDriverInstalled ? 'text-emerald-400' : 'text-amber-400'
+                    }`}
+                  />
+                  <span className="text-slate-200 leading-relaxed">
+                    {vcamStatus.phonecamDriverInstalled ? t.driverInstalled : t.driverNotInstalled}
+                  </span>
+                </div>
+                <div className="flex gap-2">
+                  {!vcamStatus.phonecamDriverInstalled ? (
+                    <button
+                      disabled={installingDriver}
+                      onClick={onInstallDriver}
+                      className="flex-1 h-8 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:bg-slate-700 text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>{installingDriver ? t.installingDriver : t.installDriver}</span>
+                    </button>
+                  ) : (
+                    <button
+                      disabled={installingDriver}
+                      onClick={onUninstallDriver}
+                      className="flex-1 h-8 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 text-xs font-semibold"
+                    >
+                      {t.uninstallDriver}
+                    </button>
+                  )}
                 </div>
               </div>
             </Section>
@@ -786,15 +913,21 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                   <select
                     value={vcamTarget.backend}
                     onChange={(e) =>
-                      onChangeVcamTarget({ ...vcamTarget, backend: e.target.value as 'obs' | 'unity' })
+                      onChangeVcamTarget({
+                        ...vcamTarget,
+                        backend: e.target.value as 'phonecam' | 'obs' | 'unity',
+                      })
                     }
                     className="w-full h-8 px-2 rounded-lg bg-[#182133] border border-[#243047] text-xs text-white"
                   >
+                    <option value="phonecam">
+                      PhoneCam Camera (Standalone) {vcamStatus.phonecamDriverInstalled ? '✓' : `(${t.notInstalled})`}
+                    </option>
                     <option value="obs">
-                      OBS Virtual Camera {vcamStatus.availableBackends.includes('obs') ? '✓' : '(Not Detected)'}
+                      OBS Virtual Camera {vcamStatus.availableBackends.includes('obs') ? '✓' : `(${t.notDetected})`}
                     </option>
                     <option value="unity">
-                      UnityCapture (No OBS Needed) {vcamStatus.availableBackends.includes('unity') ? '✓' : '(Not Installed)'}
+                      UnityCapture {vcamStatus.availableBackends.includes('unity') ? '✓' : `(${t.notInstalled})`}
                     </option>
                   </select>
                 </div>

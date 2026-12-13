@@ -17,6 +17,7 @@ object PacketType {
     const val CONTROL: Byte = 0x03
     const val PING: Byte = 0x04
     const val PONG: Byte = 0x05
+    const val BYE: Byte = 0x06
 }
 
 object VideoFlags {
@@ -66,6 +67,11 @@ class PacketWriter(private val out: OutputStream) {
     @Throws(IOException::class)
     fun writePong(echoTimestampUs: Long) {
         writePacket(PacketType.PONG, 0, echoTimestampUs, ByteArray(0))
+    }
+
+    @Throws(IOException::class)
+    fun writeBye() {
+        writePacket(PacketType.BYE, 0, System.nanoTime() / 1000L, ByteArray(0))
     }
 }
 

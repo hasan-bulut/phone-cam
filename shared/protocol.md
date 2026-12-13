@@ -16,7 +16,8 @@ PhoneCam uses a single unified TCP connection for both **USB (`adb forward tcp:9
     - `model`: `Build.MODEL`
     - `ver`: `1`
     - `pin`: `1` if PIN required, `0` otherwise
-  - Android also displays its LAN IPv4 address, port, and a scannable QR code (`phonecam://<ip>:<port>?pin=<optional>`).
+  - PC displays a scannable QR code (`phonecam-pc://<pc-ip>:9877?token=<session-token>`) backed by a Reverse QR Pairing TCP listener; scanning it from the Android app connects immediately on that same socket without requiring a manual PIN.
+  - Android also displays its LAN IPv4 address and port for manual IP fallback.
 
 ---
 
@@ -26,7 +27,7 @@ Every packet on the TCP stream starts with a **14-byte big-endian header**:
 
 | Offset | Size | Type | Field | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `0` | 1 | `uint8` | `type` | Packet type (`0x01` Video, `0x02` Audio, `0x03` Control JSON, `0x04` Ping, `0x05` Pong) |
+| `0` | 1 | `uint8` | `type` | Packet type (`0x01` Video, `0x02` Audio, `0x03` Control JSON, `0x04` Ping, `0x05` Pong, `0x06` Bye) |
 | `1` | 1 | `uint8` | `flags` | Bitmask flags (see below) |
 | `2` | 8 | `int64` | `timestampUs` | Presentation timestamp in microseconds (big-endian) |
 | `10` | 4 | `uint32` | `payloadLen` | Payload length in bytes (max 16 MB) |
@@ -50,6 +51,8 @@ Every packet on the TCP stream starts with a **14-byte big-endian header**:
   - `payloadLen`: `0`
 - **`0x05` PONG** (Android -> Desktop):
   - Echoes back the exact `timestampUs` from the received `PING` so Desktop computes exact RTT latency.
+- **`0x06` BYE** (Bidirectional):
+  - Graceful disconnect notification sent before closing the TCP socket so the peer clears connected state in < 20ms.
 
 ---
 
@@ -162,6 +165,7 @@ Sent immediately after successful `HELLO`. Describes every accessible camera and
   "op": "START_STREAM",
   "settings": {
     "cameraId": "0",
+    "videoEnabled": true,
     "width": 1920,
     "height": 1080,
     "fps": 60,

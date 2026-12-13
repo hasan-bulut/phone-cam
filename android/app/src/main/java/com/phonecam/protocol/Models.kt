@@ -23,13 +23,25 @@ data class VideoProfile(
     val width: Int,
     val height: Int,
     val fpsList: List<Int>,
-    val codecs: List<String>
+    val codecs: List<String>,
+    val fpsByCodec: Map<String, List<Int>> = emptyMap()
 ) {
+    fun fpsForCodec(codec: String): List<Int> {
+        return fpsByCodec[codec.lowercase()]?.takeIf { it.isNotEmpty() } ?: fpsList
+    }
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("width", width)
         put("height", height)
         put("fpsList", JSONArray(fpsList))
         put("codecs", JSONArray(codecs))
+        if (fpsByCodec.isNotEmpty()) {
+            val mapObj = JSONObject()
+            for ((k, v) in fpsByCodec) {
+                mapObj.put(k, JSONArray(v))
+            }
+            put("fpsByCodec", mapObj)
+        }
     }
 }
 
@@ -118,12 +130,14 @@ data class StabilizationCapability(
 data class FlashCapability(
     val supported: Boolean,
     val strengthControlSupported: Boolean,
-    val maxStrength: Int
+    val maxStrength: Int,
+    val defaultStrength: Int = 1
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("supported", supported)
         put("strengthControlSupported", strengthControlSupported)
         put("maxStrength", maxStrength)
+        put("defaultStrength", defaultStrength)
     }
 }
 
@@ -185,6 +199,7 @@ data class DeviceCapabilities(
 
 data class CameraSettings(
     val cameraId: String = "0",
+    val videoEnabled: Boolean = true,
     val width: Int = 1920,
     val height: Int = 1080,
     val fps: Int = 30,
@@ -219,6 +234,7 @@ data class CameraSettings(
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("cameraId", cameraId)
+        put("videoEnabled", videoEnabled)
         put("width", width)
         put("height", height)
         put("fps", fps)
@@ -270,6 +286,7 @@ data class CameraSettings(
     fun merge(json: JSONObject): CameraSettings {
         return copy(
             cameraId = if (json.has("cameraId")) json.getString("cameraId") else cameraId,
+            videoEnabled = if (json.has("videoEnabled")) json.getBoolean("videoEnabled") else videoEnabled,
             width = if (json.has("width")) json.getInt("width") else width,
             height = if (json.has("height")) json.getInt("height") else height,
             fps = if (json.has("fps")) json.getInt("fps") else fps,
@@ -315,13 +332,10 @@ data class CameraSettings(
                 ?: cam.videoProfiles.firstOrNull()
             val width = preferredProfile?.width ?: 1280
             val height = preferredProfile?.height ?: 720
-            val fps = when {
-                preferredProfile == null -> 30
-                preferredProfile.fpsList.contains(30) -> 30
-                else -> preferredProfile.fpsList.firstOrNull() ?: 30
-            }
             val codec = if (preferredProfile?.codecs?.contains("h264") == true) "h264"
                 else preferredProfile?.codecs?.firstOrNull() ?: "h264"
+            val codecFps = preferredProfile?.fpsForCodec(codec) ?: listOf(30)
+            val fps = if (codecFps.contains(30)) 30 else codecFps.firstOrNull() ?: 30
 
             return CameraSettings(
                 cameraId = cam.id,
@@ -338,7 +352,7 @@ data class CameraSettings(
                 ),
                 oisEnabled = cam.stabilization.oisSupported,
                 eisEnabled = cam.stabilization.eisSupported,
-                torchStrength = 1.coerceAtMost(cam.flash.maxStrength.coerceAtLeast(1))
+                torchStrength = cam.flash.defaultStrength.coerceIn(1, cam.flash.maxStrength.coerceAtLeast(1))
             )
         }
     }

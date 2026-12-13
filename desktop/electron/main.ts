@@ -1,8 +1,10 @@
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, session, shell } from 'electron';
+import net from 'net';
 import path from 'path';
 import { AdbManager } from './transport/adbManager';
 import { WifiDiscovery } from './transport/wifiDiscovery';
 import { PhoneClient } from './transport/phoneClient';
+import { QrPairingServer } from './transport/qrPairingServer';
 import { VirtualCamManager } from './vcam/vcamManager';
 import { RecorderManager } from './recorder/recorderManager';
 import { PresetStore } from './presets/presetStore';
@@ -16,6 +18,7 @@ import {
 let mainWindow: BrowserWindow | null = null;
 let adbManager: AdbManager;
 let wifiDiscovery: WifiDiscovery;
+let qrPairingServer: QrPairingServer;
 let phoneClient: PhoneClient;
 let vcamManager: VirtualCamManager;
 let recorderManager: RecorderManager;
@@ -23,6 +26,7 @@ let presetStore: PresetStore;
 
 let currentConnection: ConnectionStatus = { state: 'disconnected' };
 let currentSettings: CameraSettings | null = null;
+let connectedUsbSerial: string | null = null;
 
 function sendToRenderer(channel: string, payload: unknown) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -56,7 +60,7 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      backgroundThrottling: false, // Keep 60fps smooth even when minimized to virtual cam
+      backgroundThrottling: false,
     },
   });
 
@@ -76,18 +80,59 @@ function setupServices() {
   const resPath = app.isPackaged ? process.resourcesPath : path.resolve(__dirname, '..');
   adbManager = new AdbManager(resPath);
   wifiDiscovery = new WifiDiscovery();
+  qrPairingServer = new QrPairingServer();
   phoneClient = new PhoneClient();
   vcamManager = new VirtualCamManager(resPath);
   recorderManager = new RecorderManager(resPath);
   presetStore = new PresetStore(app.getPath('userData'));
 
-  adbManager.on('devices', broadcastDevices);
+  adbManager.on('devices', (usbDevs: DiscoveredDevice[]) => {
+    broadcastDevices();
+    // Instant USB unplug detection so PC never stays stuck thinking phone is connected
+    if (connectedUsbSerial && phoneClient.isConnected()) {
+      const stillOnline = usbDevs.some((d) => d.serial === connectedUsbSerial && d.usbStatus === 'device');
+      if (!stillOnline) {
+        connectedUsbSerial = null;
+        phoneClient.disconnect();
+        void recorderManager.stopRecording();
+        recorderManager.resetStreamState();
+        vcamManager.stop();
+        vcamManager.stopAudioBridge();
+        vcamManager.resetStreamState();
+        updateConnection({ state: 'disconnected', error: 'USB kablo bağlantısı kesildi' });
+      }
+    }
+  });
   wifiDiscovery.on('devices', broadcastDevices);
 
-  adbManager.startPolling(2500);
-  wifiDiscovery.start();
+  // Reverse QR Pairing: phone scanned the QR displayed on PC and dialed into us!
+  qrPairingServer.on(
+    'paired',
+    ({
+      socket,
+      remoteIp,
+      phoneName,
+      leftover,
+    }: {
+      socket: net.Socket;
+      remoteIp: string;
+      phoneName: string;
+      leftover: Buffer;
+    }) => {
+      connectedUsbSerial = null;
+      updateConnection({
+        state: 'connecting',
+        transport: 'wifi',
+        targetLabel: `Wi-Fi QR (${phoneName || remoteIp})`,
+      });
+      phoneClient.adoptSocket(socket, leftover);
+    }
+  );
 
-  // Wire PhoneClient events -> Renderer + VirtualCam + Recorder
+  adbManager.startPolling(2000);
+  wifiDiscovery.start();
+  qrPairingServer.start(9877);
+
   phoneClient.on('connected', () => {
     updateConnection({ ...currentConnection, state: 'connected', error: undefined });
   });
@@ -106,12 +151,20 @@ function setupServices() {
     }
     updateConnection({ ...currentConnection, state: 'connected', error: undefined });
     sendToRenderer('event:capabilities', caps);
-    // Auto-start stream immediately on connection for instant preview
     phoneClient.startStream(caps.currentState);
   });
 
   phoneClient.on('state_sync', (data: { streaming: boolean; settings: CameraSettings }) => {
     currentSettings = data.settings;
+    if (!data.settings.videoEnabled) {
+      vcamManager.resetStreamState();
+      if (recorderManager.getStatus().recording) {
+        void recorderManager.stopRecording();
+      }
+    }
+    if (!data.settings.audioEnabled) {
+      vcamManager.stopAudioBridge();
+    }
     updateConnection({
       ...currentConnection,
       state: data.streaming ? 'streaming' : 'connected',
@@ -132,11 +185,16 @@ function setupServices() {
   });
 
   phoneClient.on('disconnected', () => {
-    recorderManager.stopRecording();
+    connectedUsbSerial = null;
+    void recorderManager.stopRecording();
+    recorderManager.resetStreamState();
+    vcamManager.stop();
+    vcamManager.stopAudioBridge();
+    vcamManager.resetStreamState();
     updateConnection({ state: 'disconnected' });
   });
 
-  // High-throughput 3-way media tee (Preview + VirtualCam + Zero-Copy MP4 Recorder)
+  // 3-way Video Tee (Preview + VirtualCam + Zero-Copy MP4 Recorder)
   phoneClient.on('video', (pkt) => {
     vcamManager.feedVideoPacket(pkt.flags, pkt.data);
     recorderManager.feedVideoPacket(pkt.flags, pkt.data);
@@ -147,7 +205,9 @@ function setupServices() {
     });
   });
 
+  // 2-way Audio Tee (DirectShow PhoneCam Microphone SHM + Renderer WebAudio Output/VU)
   phoneClient.on('audio', (pkt) => {
+    vcamManager.feedAudioPacket(pkt.flags, pkt.data);
     sendToRenderer('event:audio', {
       flags: pkt.flags,
       timestampUs: pkt.timestampUs,
@@ -170,13 +230,25 @@ function setupIpc() {
     return [...adbManager.getDevices(), ...wifiDiscovery.getDevices()];
   });
 
+  ipcMain.handle('qr:getInfo', () => qrPairingServer.getInfoAsync());
+  ipcMain.handle('qr:setIp', (_e, ip: string) => qrPairingServer.setSelectedIp(ip));
+  ipcMain.handle('qr:regenerate', () => qrPairingServer.regenerateToken());
+  ipcMain.handle('qr:allowFirewall', () => vcamManager.allowQrFirewallPorts());
+  ipcMain.handle('external:openUrl', async (_e, url: string) => {
+    if (typeof url === 'string' && url.startsWith('https://')) {
+      await shell.openExternal(url);
+    }
+  });
+
   ipcMain.handle('connect:usb', async (_e, { serial, pin }: { serial: string; pin?: string }) => {
     try {
+      connectedUsbSerial = serial;
       updateConnection({ state: 'connecting', transport: 'usb', targetLabel: `USB (${serial})` });
       const localPort = await adbManager.forwardPort(serial, 9876);
       await phoneClient.connect('127.0.0.1', localPort, pin || '');
       return { ok: true };
     } catch (err) {
+      connectedUsbSerial = null;
       const msg = err instanceof Error ? err.message : String(err);
       updateConnection({ state: 'disconnected', error: msg });
       return { ok: false, error: msg };
@@ -185,6 +257,7 @@ function setupIpc() {
 
   ipcMain.handle('connect:wifi', async (_e, { host, port, pin }: { host: string; port: number; pin?: string }) => {
     try {
+      connectedUsbSerial = null;
       updateConnection({ state: 'connecting', transport: 'wifi', targetLabel: `Wi-Fi (${host}:${port})` });
       await phoneClient.connect(host.trim(), port || 9876, pin || '');
       return { ok: true };
@@ -200,7 +273,12 @@ function setupIpc() {
   });
 
   ipcMain.handle('connect:disconnect', async () => {
+    connectedUsbSerial = null;
     await recorderManager.stopRecording();
+    recorderManager.resetStreamState();
+    vcamManager.stop();
+    vcamManager.stopAudioBridge();
+    vcamManager.resetStreamState();
     phoneClient.disconnect();
     updateConnection({ state: 'disconnected' });
   });
@@ -216,6 +294,29 @@ function setupIpc() {
   ipcMain.handle('stream:setParams', (_e, params: Partial<CameraSettings>) => {
     if (currentSettings) {
       currentSettings = { ...currentSettings, ...params };
+      if (
+        params.rotation !== undefined ||
+        params.mirrorH !== undefined ||
+        params.mirrorV !== undefined
+      ) {
+        const restarted = vcamManager.updateTransform({
+          rotation: currentSettings.rotation,
+          mirrorH: currentSettings.mirrorH,
+          mirrorV: currentSettings.mirrorV,
+        });
+        if (restarted) {
+          phoneClient.requestKeyframe();
+        }
+      }
+      if (params.videoEnabled === false) {
+        vcamManager.resetStreamState();
+        if (recorderManager.getStatus().recording) {
+          void recorderManager.stopRecording();
+        }
+      }
+      if (params.audioEnabled === false) {
+        vcamManager.stopAudioBridge();
+      }
     }
     phoneClient.setParams(params);
   });
@@ -228,7 +329,7 @@ function setupIpc() {
     phoneClient.requestKeyframe();
   });
 
-  ipcMain.handle('vcam:status', () => vcamManager.getStatus());
+  ipcMain.handle('vcam:status', () => vcamManager.refreshDriverStatus());
 
   ipcMain.handle('vcam:start', (_e, opts) => {
     const codec: 'h264' | 'hevc' = currentSettings?.codec === 'hevc' ? 'hevc' : 'h264';
@@ -240,6 +341,8 @@ function setupIpc() {
   });
 
   ipcMain.handle('vcam:stop', () => vcamManager.stop());
+  ipcMain.handle('vcam:installDriver', () => vcamManager.installPhoneCamDriver());
+  ipcMain.handle('vcam:uninstallDriver', () => vcamManager.uninstallPhoneCamDriver());
 
   ipcMain.handle('rec:status', () => recorderManager.getStatus());
 
@@ -275,7 +378,6 @@ function setupIpc() {
   });
   ipcMain.handle('presets:delete', (_e, id: string) => presetStore.delete(id));
 
-  // Built-in universal compatibility simulator (lets anyone inspect flagship vs limited UI dynamically)
   ipcMain.handle('demo:load', (_e, profile: 'flagship' | 'midrange') => {
     const caps = buildDemoCapabilities(profile);
     currentSettings = caps.currentState!;
@@ -288,7 +390,7 @@ function setupIpc() {
 function buildDemoCapabilities(profile: 'flagship' | 'midrange'): DeviceCapabilities {
   if (profile === 'midrange') {
     const settings: CameraSettings = {
-      cameraId: '0', width: 1920, height: 1080, fps: 30, codec: 'h264', bitrateMbps: 12,
+      cameraId: '0', videoEnabled: true, width: 1920, height: 1080, fps: 30, codec: 'h264', bitrateMbps: 12,
       keyframeIntervalSec: 1, audioEnabled: true, audioSource: 'mic', audioChannels: 1,
       zoom: 1.0, focusMode: 'auto', manualFocusDistance: 0, afLock: false,
       exposureMode: 'auto', evCompensation: 0, aeLock: false, iso: 200, exposureTimeNs: 33333333,
@@ -344,7 +446,7 @@ function buildDemoCapabilities(profile: 'flagship' | 'midrange'): DeviceCapabili
   }
 
   const settings: CameraSettings = {
-    cameraId: '0', width: 3840, height: 2160, fps: 60, codec: 'h264', bitrateMbps: 42,
+    cameraId: '0', videoEnabled: true, width: 3840, height: 2160, fps: 60, codec: 'h264', bitrateMbps: 42,
     keyframeIntervalSec: 1, audioEnabled: true, audioSource: 'camcorder', audioChannels: 1,
     zoom: 1.0, focusMode: 'auto', manualFocusDistance: 0, afLock: false,
     exposureMode: 'auto', evCompensation: 0, aeLock: false, iso: 200, exposureTimeNs: 16666666,
@@ -408,6 +510,15 @@ function buildDemoCapabilities(profile: 'flagship' | 'midrange'): DeviceCapabili
 }
 
 app.whenReady().then(() => {
+  // Allow media device enumeration so real WASAPI audio output labels (e.g. VB-Cable) are visible
+  const allowedMediaPerms = new Set(['media', 'audioCapture', 'speaker-selection']);
+  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+    return allowedMediaPerms.has(String(permission));
+  });
+  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+    callback(allowedMediaPerms.has(String(permission)));
+  });
+
   setupServices();
   setupIpc();
   createWindow();
@@ -417,13 +528,25 @@ app.whenReady().then(() => {
   });
 });
 
-app.on('before-quit', async () => {
+let isQuitting = false;
+app.on('before-quit', (event) => {
+  if (isQuitting) return;
+  isQuitting = true;
+  event.preventDefault();
+
   adbManager?.stopPolling();
   wifiDiscovery?.stop();
+  qrPairingServer?.stop();
   vcamManager?.stop();
-  await recorderManager?.stopRecording();
+  vcamManager?.stopAudioBridge();
   phoneClient?.disconnect();
-  await adbManager?.removeAllForwards();
+
+  void Promise.allSettled([
+    recorderManager?.stopRecording(),
+    adbManager?.removeAllForwards(),
+  ]).finally(() => {
+    app.quit();
+  });
 });
 
 app.on('window-all-closed', () => {

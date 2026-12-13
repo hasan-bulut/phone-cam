@@ -7,6 +7,7 @@ export const PACKET_AUDIO = 0x02;
 export const PACKET_CONTROL = 0x03;
 export const PACKET_PING = 0x04;
 export const PACKET_PONG = 0x05;
+export const PACKET_BYE = 0x06;
 
 export const VIDEO_FLAG_CONFIG = 0x01;
 export const VIDEO_FLAG_KEYFRAME = 0x02;
@@ -16,6 +17,8 @@ export const AUDIO_FLAG_STEREO = 0x01;
 
 const HEADER_SIZE = 14;
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
+const PING_INTERVAL_MS = 1000;
+const RX_WATCHDOG_TIMEOUT_MS = 4000;
 
 export interface VideoPacketEvent {
   flags: number;
@@ -35,6 +38,7 @@ export class PhoneClient extends EventEmitter {
   private pingTimer: NodeJS.Timeout | null = null;
   private connected = false;
   private lastLatencyMs = 0;
+  private lastRxTimeMs = 0;
 
   connect(host: string, port: number, pin = ''): Promise<void> {
     this.disconnect();
@@ -55,47 +59,74 @@ export class PhoneClient extends EventEmitter {
 
       sock.connect(port, host, () => {
         sock.setTimeout(0);
-        sock.setNoDelay(true);
-        sock.setKeepAlive(true, 5000);
-        this.connected = true;
+        this.attachConnectedSocket(sock, pin);
         settled = true;
-
-        this.sendControl({
-          op: 'HELLO',
-          clientName: 'PhoneCam Studio',
-          protocolVersion: 1,
-          pin,
-        });
-
-        this.startPingLoop();
-        this.emit('connected');
         resolve();
-      });
-
-      sock.on('data', (chunk: Buffer) => {
-        this.onRawData(chunk);
       });
 
       sock.on('error', (err: Error) => {
         if (!settled) {
           settled = true;
+          this.cleanupSocket();
           reject(err);
         } else {
           this.emit('error', err.message);
         }
       });
-
-      sock.on('close', () => {
-        const wasConnected = this.connected;
-        this.cleanupSocket();
-        if (wasConnected) {
-          this.emit('disconnected');
-        }
-      });
     });
   }
 
+  /**
+   * Adopts an already-connected socket accepted by QrPairingServer (reverse Wi-Fi QR pairing).
+   */
+  adoptSocket(sock: net.Socket, leftover?: Buffer) {
+    this.disconnect();
+    this.socket = sock;
+    this.rxBuffer = Buffer.alloc(0);
+
+    sock.on('error', (err: Error) => {
+      this.emit('error', err.message);
+    });
+
+    this.attachConnectedSocket(sock, '');
+    if (leftover && leftover.length > 0) {
+      this.onRawData(leftover);
+    }
+  }
+
+  private attachConnectedSocket(sock: net.Socket, pin: string) {
+    sock.setNoDelay(true);
+    sock.setKeepAlive(true, 3000);
+    this.connected = true;
+    this.lastRxTimeMs = Date.now();
+
+    sock.on('data', (chunk: Buffer) => {
+      if (this.socket !== sock) return;
+      this.onRawData(chunk);
+    });
+
+    sock.on('close', () => {
+      if (this.socket !== sock) return;
+      const wasConnected = this.connected;
+      this.cleanupSocket();
+      if (wasConnected) {
+        this.emit('disconnected');
+      }
+    });
+
+    this.sendControl({
+      op: 'HELLO',
+      clientName: 'PhoneCam Studio',
+      protocolVersion: 1,
+      pin,
+    });
+
+    this.startPingLoop();
+    this.emit('connected');
+  }
+
   private onRawData(chunk: Buffer) {
+    this.lastRxTimeMs = Date.now();
     this.rxBuffer = this.rxBuffer.length === 0 ? chunk : Buffer.concat([this.rxBuffer, chunk]);
 
     while (this.rxBuffer.length >= HEADER_SIZE) {
@@ -106,17 +137,24 @@ export class PhoneClient extends EventEmitter {
 
       if (payloadLen > MAX_PAYLOAD_BYTES) {
         this.emit('error', `Protocol framing error (invalid payload size ${payloadLen})`);
-        this.disconnect();
+        this.forceDisconnect();
         return;
       }
 
       if (this.rxBuffer.length < HEADER_SIZE + payloadLen) {
-        // Wait for remaining bytes
         return;
       }
 
       const payload = Buffer.from(this.rxBuffer.subarray(HEADER_SIZE, HEADER_SIZE + payloadLen));
-      this.rxBuffer = this.rxBuffer.subarray(HEADER_SIZE + payloadLen);
+      const remaining = this.rxBuffer.length - (HEADER_SIZE + payloadLen);
+      if (remaining === 0) {
+        this.rxBuffer = Buffer.alloc(0);
+      } else {
+        const sliced = this.rxBuffer.subarray(HEADER_SIZE + payloadLen);
+        this.rxBuffer = sliced.buffer.byteLength > 256 * 1024 && remaining < 8192
+          ? Buffer.from(sliced)
+          : sliced;
+      }
 
       const timestampUs = Number(tsBig);
       this.handlePacket(type, flags, timestampUs, payload);
@@ -146,6 +184,9 @@ export class PhoneClient extends EventEmitter {
         this.emit('latency', rttMs);
         break;
       }
+      case PACKET_BYE:
+        this.forceDisconnect();
+        break;
     }
   }
 
@@ -169,6 +210,9 @@ export class PhoneClient extends EventEmitter {
         this.emit('telemetry', tel);
         break;
       }
+      case 'DISCONNECT':
+        this.forceDisconnect();
+        break;
       case 'ERROR':
         this.emit('phone_error', {
           code: String(msg.code || 'ERROR'),
@@ -180,14 +224,18 @@ export class PhoneClient extends EventEmitter {
 
   private writePacket(type: number, flags: number, timestampUs: number, payload: Buffer) {
     if (!this.socket || !this.connected || this.socket.destroyed) return;
-    const header = Buffer.allocUnsafe(HEADER_SIZE);
-    header.writeUInt8(type, 0);
-    header.writeUInt8(flags, 1);
-    header.writeBigInt64BE(BigInt(Math.max(0, Math.floor(timestampUs))), 2);
-    header.writeUInt32BE(payload.length, 10);
-    this.socket.write(header);
-    if (payload.length > 0) {
-      this.socket.write(payload);
+    try {
+      const header = Buffer.allocUnsafe(HEADER_SIZE);
+      header.writeUInt8(type, 0);
+      header.writeUInt8(flags, 1);
+      header.writeBigInt64BE(BigInt(Math.max(0, Math.floor(timestampUs))), 2);
+      header.writeUInt32BE(payload.length, 10);
+      this.socket.write(header);
+      if (payload.length > 0) {
+        this.socket.write(payload);
+      }
+    } catch {
+      this.forceDisconnect();
     }
   }
 
@@ -228,9 +276,14 @@ export class PhoneClient extends EventEmitter {
   private startPingLoop() {
     this.stopPingLoop();
     this.pingTimer = setInterval(() => {
+      if (this.connected && Date.now() - this.lastRxTimeMs > RX_WATCHDOG_TIMEOUT_MS) {
+        this.emit('error', 'Telefonla bağlantı koptu (yanıt alınamıyor)');
+        this.forceDisconnect();
+        return;
+      }
       const nowUs = Math.floor(performance.now() * 1000);
       this.writePacket(PACKET_PING, 0, nowUs, Buffer.alloc(0));
-    }, 2000);
+    }, PING_INTERVAL_MS);
   }
 
   private stopPingLoop() {
@@ -247,18 +300,43 @@ export class PhoneClient extends EventEmitter {
     this.socket = null;
   }
 
-  disconnect() {
-    this.stopPingLoop();
-    this.connected = false;
-    if (this.socket) {
+  private forceDisconnect() {
+    const wasConnected = this.connected;
+    const sock = this.socket;
+    this.cleanupSocket();
+    if (sock) {
       try {
-        this.socket.destroy();
+        sock.destroy();
       } catch {
         // ignore
       }
-      this.socket = null;
     }
-    this.rxBuffer = Buffer.alloc(0);
+    if (wasConnected) {
+      this.emit('disconnected');
+    }
+  }
+
+  disconnect() {
+    const sock = this.socket;
+    if (sock && this.connected && !sock.destroyed) {
+      try {
+        // Send graceful BYE so Android disconnects immediately (<20ms)
+        this.writePacket(PACKET_BYE, 0, Math.floor(performance.now() * 1000), Buffer.alloc(0));
+      } catch {
+        // ignore
+      }
+    }
+    this.cleanupSocket();
+    if (sock) {
+      try {
+        sock.end();
+        setTimeout(() => {
+          try { sock.destroy(); } catch { /* ignore */ }
+        }, 120);
+      } catch {
+        try { sock.destroy(); } catch { /* ignore */ }
+      }
+    }
   }
 
   isConnected(): boolean {

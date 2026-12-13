@@ -13,7 +13,6 @@ import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -29,7 +28,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -38,8 +36,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.phonecam.service.PhoneCamService
 import com.phonecam.service.ServiceUiState
-import com.phonecam.ui.QrCodeGenerator
+import com.phonecam.ui.QrScannerOverlay
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
@@ -86,6 +85,7 @@ class MainActivity : ComponentActivity() {
             val svc = serviceFlow.value
             val uiState by (svc?.uiState ?: fallbackState).collectAsState()
             val hasPerm by permissionsGranted
+            var scanningQr by remember { mutableStateOf(false) }
 
             // Dynamically adjust window brightness for AMOLED Screen Dim mode
             LaunchedEffect(uiState.screenDim) {
@@ -104,28 +104,49 @@ class MainActivity : ComponentActivity() {
                     onSurface = Color(0xFFF1F5F9)
                 )
             ) {
-                if (uiState.screenDim) {
-                    BlackoutOverlay(
-                        uiState = uiState,
-                        onWake = { svc?.setScreenDim(false) }
-                    )
-                } else {
-                    PhoneCamScreen(
-                        hasPermission = hasPerm,
-                        uiState = uiState,
-                        onRequestPermission = { checkAndRequestPermissions() },
-                        onRefreshIp = { svc?.refreshNetworkInfo() },
-                        onTogglePin = { svc?.setPinEnabled(it) },
-                        onRegeneratePin = { svc?.regeneratePin() },
-                        onDimScreen = { svc?.setScreenDim(true) },
-                        onStopService = {
-                            val stop = Intent(this, PhoneCamService::class.java).apply {
-                                action = PhoneCamService.ACTION_STOP
+                when {
+                    scanningQr && hasPerm -> {
+                        QrScannerOverlay(
+                            onScanned = { scanned ->
+                                scanningQr = false
+                                svc?.connectViaPcQr(scanned.hosts, scanned.port, scanned.token)
+                            },
+                            onCancel = { scanningQr = false }
+                        )
+                    }
+                    uiState.screenDim -> {
+                        BlackoutOverlay(
+                            uiState = uiState,
+                            onWake = { svc?.setScreenDim(false) }
+                        )
+                    }
+                    else -> {
+                        PhoneCamScreen(
+                            hasPermission = hasPerm,
+                            uiState = uiState,
+                            onRequestPermission = { checkAndRequestPermissions() },
+                            onOpenQrScanner = {
+                                svc?.prepareForQrScan()
+                                scanningQr = true
+                            },
+                            onDisconnectClient = { svc?.disconnectClient() },
+                            onRefreshIp = { svc?.refreshNetworkInfo() },
+                            onTogglePin = { svc?.setPinEnabled(it) },
+                            onRegeneratePin = { svc?.regeneratePin() },
+                            onDimScreen = { svc?.setScreenDim(true) },
+                            onStopService = {
+                                if (isBound) {
+                                    unbindService(connection)
+                                    isBound = false
+                                }
+                                val stop = Intent(this, PhoneCamService::class.java).apply {
+                                    action = PhoneCamService.ACTION_STOP
+                                }
+                                startService(stop)
+                                finish()
                             }
-                            startService(stop)
-                            finish()
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -189,10 +210,12 @@ private fun BlackoutOverlay(
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             Text(
-                text = if (uiState.streaming) {
-                    "● ${uiState.settings.width}x${uiState.settings.height} · ${uiState.actualFps.toInt()} FPS"
-                } else {
-                    "PhoneCam Aktif"
+                text = when {
+                    uiState.streaming && uiState.settings.videoEnabled ->
+                        "● ${uiState.settings.width}×${uiState.settings.height} · ${uiState.actualFps.toInt()} FPS"
+                    uiState.streaming && uiState.settings.audioEnabled ->
+                        "● Yalnızca Mikrofon Aktif (48 kHz)"
+                    else -> "PhoneCam Aktif"
                 },
                 color = Color(0xFF334155),
                 fontSize = 13.sp,
@@ -213,6 +236,8 @@ private fun PhoneCamScreen(
     hasPermission: Boolean,
     uiState: ServiceUiState,
     onRequestPermission: () -> Unit,
+    onOpenQrScanner: () -> Unit,
+    onDisconnectClient: () -> Unit,
     onRefreshIp: () -> Unit,
     onTogglePin: (Boolean) -> Unit,
     onRegeneratePin: () -> Unit,
@@ -240,7 +265,7 @@ private fun PhoneCamScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "PhoneCam",
                         fontSize = 26.sp,
@@ -289,32 +314,63 @@ private fun PhoneCamScreen(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
-                        MetricTile("Çözünürlük", "${uiState.settings.width}×${uiState.settings.height}")
-                        MetricTile("FPS", if (uiState.streaming) "${uiState.actualFps.toInt()} fps" else "${uiState.settings.fps} hedef")
-                        MetricTile("Bitrate", if (uiState.streaming) String.format("%.1f Mbps", uiState.bitrateMbps) else "—")
+                        MetricTile(
+                            "Video",
+                            if (!uiState.settings.videoEnabled) "Kapalı (Ses)"
+                            else "${uiState.settings.width}×${uiState.settings.height}"
+                        )
+                        MetricTile(
+                            "FPS",
+                            if (uiState.streaming && uiState.settings.videoEnabled) "${uiState.actualFps.toInt()} fps"
+                            else if (!uiState.settings.videoEnabled) "—"
+                            else "${uiState.settings.fps} hedef"
+                        )
+                        MetricTile(
+                            "Bitrate",
+                            if (uiState.streaming && uiState.settings.videoEnabled)
+                                String.format(Locale.US, "%.1f Mbps", uiState.bitrateMbps)
+                            else "—"
+                        )
                         MetricTile("Pil / Isı", "${uiState.batteryPercent}% · ${uiState.batteryTempC.toInt()}°C")
                     }
 
                     val camCount = uiState.capabilities?.cameras?.size ?: 0
                     val maxProfile = uiState.capabilities?.cameras?.flatMap { it.videoProfiles }
                         ?.maxByOrNull { it.width * it.height }
+                    val maxFpsOverall = uiState.capabilities?.cameras?.flatMap { it.videoProfiles }
+                        ?.flatMap { it.fpsList }?.maxOrNull() ?: 30
                     Text(
-                        text = "Algılanan: $camCount lens · Maks: ${maxProfile?.width ?: 0}×${maxProfile?.height ?: 0} @ ${maxProfile?.fpsList?.maxOrNull() ?: 30}fps",
+                        text = if (maxProfile != null) {
+                            "Algılanan: $camCount lens · Maks: ${maxProfile.width}×${maxProfile.height} · ${maxFpsOverall}fps"
+                        } else {
+                            "Kamera özellikleri taranıyor..."
+                        },
                         fontSize = 12.sp,
                         color = Color(0xFF94A3B8)
                     )
+
+                    if (uiState.clientConnected) {
+                        OutlinedButton(
+                            onClick = onDisconnectClient,
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp)
+                        ) {
+                            Icon(Icons.Default.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("PC Bağlantısını Kes (${uiState.clientAddress})")
+                        }
+                    }
                 }
             }
 
-            // Wi-Fi Connection & QR Card
+            // Primary Wi-Fi Action: Scan QR Code on PC
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -322,46 +378,55 @@ private fun PhoneCamScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Default.Wifi, contentDescription = null, tint = Color(0xFF38BDF8))
-                            Text("Wi-Fi Bağlantısı (Otomatik mDNS)", fontWeight = FontWeight.SemiBold)
+                            Icon(Icons.Default.QrCodeScanner, contentDescription = null, tint = Color(0xFF38BDF8))
+                            Text("Wi-Fi ile Hızlı Bağlan", fontWeight = FontWeight.SemiBold)
                         }
                         IconButton(onClick = onRefreshIp) {
                             Icon(Icons.Default.Refresh, contentDescription = "IP Yenile", tint = Color(0xFF94A3B8))
                         }
                     }
 
-                    val qrPayload = buildString {
-                        append("phonecam://${uiState.wifiIp}:${uiState.port}")
-                        if (uiState.pinEnabled && uiState.pinCode.isNotEmpty()) {
-                            append("?pin=${uiState.pinCode}")
-                        }
-                    }
-                    val qrBitmap = remember(qrPayload) { QrCodeGenerator.generate(qrPayload, 320) }
+                    Text(
+                        text = "Bilgisayarınızdaki PhoneCam uygulamasında görünen QR kodu okutarak tek seferde bağlanabilirsiniz.",
+                        fontSize = 12.sp,
+                        color = Color(0xFF94A3B8)
+                    )
 
-                    if (qrBitmap != null && uiState.wifiIp != "0.0.0.0") {
-                        Box(
-                            modifier = Modifier
-                                .size(168.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(Color.White)
-                                .padding(8.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Image(
-                                bitmap = qrBitmap.asImageBitmap(),
-                                contentDescription = "Wi-Fi Bağlantı QR Kodu",
-                                modifier = Modifier.fillMaxSize()
+                    Button(
+                        onClick = onOpenQrScanner,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("PC'deki QR Kodu Okut", fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                    }
+
+                    HorizontalDivider(color = Color(0xFF243047))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text("Manuel IP (Alternatif)", fontSize = 11.sp, color = Color(0xFF94A3B8))
+                            Text(
+                                text = "${uiState.wifiIp}:${uiState.port}",
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                color = Color(0xFF38BDF8)
                             )
                         }
+                        Text(
+                            text = "mDNS Aktif",
+                            fontSize = 11.sp,
+                            color = Color(0xFF34D399)
+                        )
                     }
-
-                    Text(
-                        text = "${uiState.wifiIp}:${uiState.port}",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        color = Color(0xFF38BDF8)
-                    )
 
                     // Optional PIN security toggle
                     Row(
@@ -370,7 +435,7 @@ private fun PhoneCamScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column {
-                            Text("Wi-Fi PIN Koruması", fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            Text("Manuel Wi-Fi PIN Koruması", fontSize = 14.sp, fontWeight = FontWeight.Medium)
                             Text(
                                 if (uiState.pinEnabled) "PIN: ${uiState.pinCode}" else "Aynı ağda doğrudan bağlantı",
                                 fontSize = 12.sp,
@@ -407,6 +472,33 @@ private fun PhoneCamScreen(
                             "Telefonu USB ile PC'ye bağlayın (USB Hata Ayıklama açık). PhoneCam PC uygulaması cihazı otomatik algılar ve 4K60 için en yüksek hızı sağlar.",
                             fontSize = 12.sp,
                             color = Color(0xFF94A3B8)
+                        )
+                    }
+                }
+            }
+
+            uiState.connectingQrTarget?.let { target ->
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0C4A6E)),
+                    shape = RoundedCornerShape(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 2.dp,
+                            color = Color(0xFF38BDF8)
+                        )
+                        Text(
+                            text = "PC'ye bağlanılıyor ($target)...",
+                            color = Color(0xFFE0F2FE),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium
                         )
                     }
                 }
@@ -458,7 +550,8 @@ private fun PhoneCamScreen(
 @Composable
 private fun StatusBadge(uiState: ServiceUiState) {
     val (bg, dot, label) = when {
-        uiState.streaming -> Triple(Color(0xFF064E3B), Color(0xFF34D399), "CANLI")
+        uiState.streaming && uiState.settings.videoEnabled -> Triple(Color(0xFF064E3B), Color(0xFF34D399), "CANLI")
+        uiState.streaming -> Triple(Color(0xFF422006), Color(0xFFFBBF24), "SADECE SES")
         uiState.clientConnected -> Triple(Color(0xFF0C4A6E), Color(0xFF38BDF8), "BAĞLI")
         else -> Triple(Color(0xFF1E293B), Color(0xFF94A3B8), "BEKLİYOR")
     }

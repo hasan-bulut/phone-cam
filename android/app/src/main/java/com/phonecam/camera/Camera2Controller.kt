@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Rect
 import android.hardware.camera2.*
+import android.hardware.camera2.params.ColorSpaceTransform
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.RggbChannelVector
@@ -13,6 +14,8 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Log
 import android.util.Range
+import android.util.Rational
+import android.util.Size
 import android.view.Surface
 import com.phonecam.protocol.CameraCapability
 import com.phonecam.protocol.CameraSettings
@@ -42,10 +45,21 @@ class Camera2Controller(
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var isHighSpeedSession = false
+    private var activeHighSpeedRange: Range<Int>? = null
     private var activeCharacteristics: CameraCharacteristics? = null
     private var activeCapability: CameraCapability? = null
     private var activeSettings: CameraSettings = CameraSettings()
     private var activeSurfaces: List<Surface> = emptyList()
+    private var pendingAfResetRunnable: Runnable? = null
+
+    private val identityColorTransform = ColorSpaceTransform(
+        arrayOf(
+            Rational(1, 1), Rational(0, 1), Rational(0, 1),
+            Rational(0, 1), Rational(1, 1), Rational(0, 1),
+            Rational(0, 1), Rational(0, 1), Rational(1, 1)
+        )
+    )
 
     // Live sensor telemetry read from TotalCaptureResult
     @Volatile var lastActiveIso: Int = 0
@@ -104,7 +118,10 @@ class Camera2Controller(
 
                     override fun onDisconnected(camera: CameraDevice) {
                         camera.close()
-                        if (cameraDevice == camera) cameraDevice = null
+                        if (cameraDevice == camera) {
+                            cameraDevice = null
+                            captureSession = null
+                        }
                         openError = "Camera disconnected"
                         openLatch.countDown()
                         onError("CAMERA_DISCONNECTED", "Camera was disconnected.")
@@ -112,7 +129,10 @@ class Camera2Controller(
 
                     override fun onError(camera: CameraDevice, error: Int) {
                         camera.close()
-                        if (cameraDevice == camera) cameraDevice = null
+                        if (cameraDevice == camera) {
+                            cameraDevice = null
+                            captureSession = null
+                        }
                         openError = "Camera open error code $error"
                         openLatch.countDown()
                         onError("CAMERA_OPEN_ERROR", "Camera error code: $error")
@@ -135,11 +155,61 @@ class Camera2Controller(
 
     private fun createSessionAndStartRepeating(): Boolean {
         val device = cameraDevice ?: return false
+        val chars = activeCharacteristics ?: return false
         val surfaces = activeSurfaces.filter { it.isValid }
         if (surfaces.isEmpty()) return false
 
+        // Decide whether to use Constrained High-Speed session (needed on OEMs that only expose 60/120fps in high-speed mode)
+        val hsRange = findHighSpeedFpsRangeIfNeeded(chars, activeSettings)
+        if (hsRange != null) {
+            if (createSessionInternal(device, surfaces, highSpeed = true, hsRange = hsRange)) {
+                return true
+            }
+            Log.w(TAG, "High-speed session failed for ${activeSettings.width}x${activeSettings.height}@${activeSettings.fps}; falling back to regular session")
+        }
+
+        return createSessionInternal(device, surfaces, highSpeed = false, hsRange = null)
+    }
+
+    private fun findHighSpeedFpsRangeIfNeeded(
+        chars: CameraCharacteristics,
+        settings: CameraSettings
+    ): Range<Int>? {
+        if (settings.fps < 60) return null
+        val regularAe = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+        val hasRegularFps = regularAe?.any { it.upper >= settings.fps } == true
+        // Prefer regular session when the device supports 60fps in regular AE ranges (keeps full live controls!)
+        if (hasRegularFps && settings.fps <= 60) return null
+
+        val streamMap = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return null
+        val targetSize = Size(settings.width, settings.height)
+        val hsSizes = try {
+            streamMap.highSpeedVideoSizes
+        } catch (_: Exception) {
+            null
+        } ?: return null
+        if (!hsSizes.contains(targetSize)) return null
+
+        val hsRanges = try {
+            streamMap.getHighSpeedVideoFpsRangesFor(targetSize)
+        } catch (_: Exception) {
+            null
+        } ?: return null
+
+        return hsRanges.firstOrNull { it.lower == settings.fps && it.upper == settings.fps }
+            ?: hsRanges.filter { it.upper == settings.fps }.maxByOrNull { it.lower }
+    }
+
+    private fun createSessionInternal(
+        device: CameraDevice,
+        surfaces: List<Surface>,
+        highSpeed: Boolean,
+        hsRange: Range<Int>?
+    ): Boolean {
         val sessionLatch = CountDownLatch(1)
         var configured = false
+        isHighSpeedSession = highSpeed
+        activeHighSpeedRange = hsRange
 
         val stateCallback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
@@ -152,12 +222,28 @@ class Camera2Controller(
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 configured = false
                 sessionLatch.countDown()
-                onError("SESSION_CONFIG_FAILED", "Failed to configure Camera2 capture session for selected resolution/FPS.")
+                if (!highSpeed) {
+                    onError("SESSION_CONFIG_FAILED", "Failed to configure Camera2 capture session for selected resolution/FPS.")
+                }
             }
         }
 
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (highSpeed) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val outputConfigs = surfaces.map { OutputConfiguration(it) }
+                    val sessionConfig = SessionConfiguration(
+                        SessionConfiguration.SESSION_HIGH_SPEED,
+                        outputConfigs,
+                        sessionExecutor,
+                        stateCallback
+                    )
+                    device.createCaptureSession(sessionConfig)
+                } else {
+                    @Suppress("DEPRECATION")
+                    device.createConstrainedHighSpeedCaptureSession(surfaces, stateCallback, bgHandler)
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 val outputConfigs = surfaces.map { OutputConfiguration(it) }
                 val sessionConfig = SessionConfiguration(
                     SessionConfiguration.SESSION_REGULAR,
@@ -171,7 +257,9 @@ class Camera2Controller(
                 device.createCaptureSession(surfaces, stateCallback, bgHandler)
             }
         } catch (e: Exception) {
-            onError("SESSION_EXCEPTION", e.message ?: "Error creating capture session")
+            if (!highSpeed) {
+                onError("SESSION_EXCEPTION", e.message ?: "Error creating capture session")
+            }
             return false
         }
 
@@ -185,67 +273,141 @@ class Camera2Controller(
     fun applyLiveSettings(newSettings: CameraSettings) {
         activeSettings = newSettings
         bgHandler?.post {
+            cancelPendingAfReset()
             applySettingsLocked(newSettings)
         }
     }
 
+    private fun cancelPendingAfReset() {
+        pendingAfResetRunnable?.let { bgHandler?.removeCallbacks(it) }
+        pendingAfResetRunnable = null
+    }
+
     /**
-     * Trigger tap-to-focus & metering at normalized (x, y) coordinates (0..1).
+     * Trigger tap-to-focus & metering at normalized (x, y) coordinates (0..1)
+     * in the PC preview coordinate space (inverts rotation & mirror transforms).
      */
     fun triggerTapFocus(normX: Float, normY: Float) {
         bgHandler?.post {
             val session = captureSession ?: return@post
             val chars = activeCharacteristics ?: return@post
             val cap = activeCapability ?: return@post
-            if (!cap.focus.tapToFocusSupported) return@post
+            val settings = activeSettings
+            if (!cap.focus.tapToFocusSupported || settings.focusMode == "manual") return@post
 
-            val sensorRect = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
-            val clampedX = normX.coerceIn(0.05f, 0.95f)
-            val clampedY = normY.coerceIn(0.05f, 0.95f)
+            val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return@post
+            val visibleRect = computeVisibleSensorRect(activeArray, cap, settings)
 
-            val cx = (clampedX * sensorRect.width()).roundToInt()
-            val cy = (clampedY * sensorRect.height()).roundToInt()
-            val halfW = (sensorRect.width() * 0.08f).roundToInt().coerceAtLeast(64)
-            val halfH = (sensorRect.height() * 0.08f).roundToInt().coerceAtLeast(64)
+            // Invert preview mirror & rotation transforms back into raw sensor coordinates
+            var sx = normX.coerceIn(0.05f, 0.95f)
+            var sy = normY.coerceIn(0.05f, 0.95f)
+            if (settings.mirrorH) sx = 1f - sx
+            if (settings.mirrorV) sy = 1f - sy
+            val (rx, ry) = when (((settings.rotation % 360) + 360) % 360) {
+                90 -> sy to (1f - sx)
+                180 -> (1f - sx) to (1f - sy)
+                270 -> (1f - sy) to sx
+                else -> sx to sy
+            }
+
+            val cx = visibleRect.left + (rx * visibleRect.width()).roundToInt()
+            val cy = visibleRect.top + (ry * visibleRect.height()).roundToInt()
+            val halfW = (visibleRect.width() * 0.08f).roundToInt().coerceAtLeast(64)
+            val halfH = (visibleRect.height() * 0.08f).roundToInt().coerceAtLeast(64)
 
             val region = Rect(
-                (cx - halfW).coerceIn(0, sensorRect.width() - 1),
-                (cy - halfH).coerceIn(0, sensorRect.height() - 1),
-                (cx + halfW).coerceIn(1, sensorRect.width()),
-                (cy + halfH).coerceIn(1, sensorRect.height())
+                (cx - halfW).coerceIn(activeArray.left, activeArray.right - 1),
+                (cy - halfH).coerceIn(activeArray.top, activeArray.bottom - 1),
+                (cx + halfW).coerceIn(activeArray.left + 1, activeArray.right),
+                (cy + halfH).coerceIn(activeArray.top + 1, activeArray.bottom)
             )
             val meteringRect = MeteringRectangle(region, MeteringRectangle.METERING_WEIGHT_MAX - 1)
+            val hasAeRegions = (chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0
 
             try {
-                // Step 1: Send single trigger capture for AF/AE convergence
-                val triggerBuilder = buildCaptureRequest(activeSettings) ?: return@post
+                cancelPendingAfReset()
+                val hsSession = if (isHighSpeedSession) {
+                    session as? CameraConstrainedHighSpeedCaptureSession
+                } else null
+
+                // Step 1: Cancel any prior AF trigger cleanly
+                val cancelBuilder = buildCaptureRequest(settings) ?: return@post
+                cancelBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL)
+                if (hsSession != null) {
+                    hsSession.captureBurst(hsSession.createHighSpeedRequestList(cancelBuilder.build()), captureCallback, bgHandler)
+                } else {
+                    session.capture(cancelBuilder.build(), captureCallback, bgHandler)
+                }
+
+                // Step 2: Lock repeating request into AUTO mode with target metering region while converging
+                val holdBuilder = buildCaptureRequest(settings) ?: return@post
+                holdBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+                holdBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
+                if (hasAeRegions) {
+                    holdBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
+                }
+                holdBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                if (hsSession != null) {
+                    hsSession.setRepeatingBurst(hsSession.createHighSpeedRequestList(holdBuilder.build()), captureCallback, bgHandler)
+                } else {
+                    session.setRepeatingRequest(holdBuilder.build(), captureCallback, bgHandler)
+                }
+
+                // Step 3: Trigger AF scan at tapped point
+                val triggerBuilder = buildCaptureRequest(settings) ?: return@post
                 triggerBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
                 triggerBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
-                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
+                if (hasAeRegions) {
                     triggerBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
                 }
                 triggerBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-                session.capture(triggerBuilder.build(), captureCallback, bgHandler)
-
-                // Step 2: Update repeating request with the metering regions (unless locked)
-                val repBuilder = buildCaptureRequest(activeSettings) ?: return@post
-                repBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(meteringRect))
-                if ((chars.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0) > 0) {
-                    repBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(meteringRect))
+                if (hsSession != null) {
+                    hsSession.captureBurst(hsSession.createHighSpeedRequestList(triggerBuilder.build()), captureCallback, bgHandler)
+                } else {
+                    session.capture(triggerBuilder.build(), captureCallback, bgHandler)
                 }
-                repBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
-                session.setRepeatingRequest(repBuilder.build(), captureCallback, bgHandler)
+
+                // Step 4: Smoothly return to continuous video AF after 4s unless AF Lock is enabled
+                if (!settings.afLock) {
+                    val resetTask = Runnable {
+                        pendingAfResetRunnable = null
+                        if (!activeSettings.afLock && activeSettings.focusMode == "auto") {
+                            applySettingsLocked(activeSettings)
+                        }
+                    }
+                    pendingAfResetRunnable = resetTask
+                    bgHandler?.postDelayed(resetTask, 4000L)
+                }
             } catch (e: Exception) {
                 Log.w(TAG, "Tap-to-focus failed: ${e.message}")
             }
         }
     }
 
+    private fun computeVisibleSensorRect(
+        activeArray: Rect,
+        cap: CameraCapability,
+        settings: CameraSettings
+    ): Rect {
+        if (!cap.zoom.supported || cap.zoom.usesZoomRatio) return activeArray
+        val z = settings.zoom.coerceIn(cap.zoom.min, cap.zoom.max).coerceAtLeast(1f)
+        val cropW = (activeArray.width() / z).roundToInt().coerceAtLeast(1)
+        val cropH = (activeArray.height() / z).roundToInt().coerceAtLeast(1)
+        val left = activeArray.left + (activeArray.width() - cropW) / 2
+        val top = activeArray.top + (activeArray.height() - cropH) / 2
+        return Rect(left, top, left + cropW, top + cropH)
+    }
+
     private fun applySettingsLocked(settings: CameraSettings) {
         val session = captureSession ?: return
         try {
             val builder = buildCaptureRequest(settings) ?: return
-            session.setRepeatingRequest(builder.build(), captureCallback, bgHandler)
+            if (isHighSpeedSession && session is CameraConstrainedHighSpeedCaptureSession) {
+                val burst = session.createHighSpeedRequestList(builder.build())
+                session.setRepeatingBurst(burst, captureCallback, bgHandler)
+            } else {
+                session.setRepeatingRequest(builder.build(), captureCallback, bgHandler)
+            }
         } catch (e: Exception) {
             Log.w(TAG, "setRepeatingRequest failed: ${e.message}")
         }
@@ -264,7 +426,11 @@ class Camera2Controller(
         }
 
         // 1. Target FPS range
-        val fpsRange = selectBestFpsRange(chars, settings.fps)
+        val fpsRange = if (isHighSpeedSession && activeHighSpeedRange != null) {
+            activeHighSpeedRange!!
+        } else {
+            selectBestFpsRange(chars, settings.fps)
+        }
         builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
 
         // 2. Zoom (API 30+ CONTROL_ZOOM_RATIO vs universal SCALER_CROP_REGION fallback)
@@ -322,12 +488,14 @@ class Camera2Controller(
             }
         }
 
-        // 5. White Balance (Auto / Presets / Manual Kelvin via RggbChannelVector)
+        // 5. White Balance (Auto / Presets / Manual Kelvin via RggbChannelVector + Transform Matrix)
         if (settings.awbMode == "manual" && cap.whiteBalance.manualKelvinSupported) {
             builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_OFF)
             builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_TRANSFORM_MATRIX)
+            builder.set(CaptureRequest.COLOR_CORRECTION_TRANSFORM, identityColorTransform)
             builder.set(CaptureRequest.COLOR_CORRECTION_GAINS, kelvinToRggbGains(settings.kelvin))
         } else {
+            builder.set(CaptureRequest.COLOR_CORRECTION_MODE, CaptureRequest.COLOR_CORRECTION_MODE_FAST)
             val awbInt = when (settings.awbMode) {
                 "incandescent" -> CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT
                 "fluorescent" -> CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT
@@ -360,17 +528,18 @@ class Camera2Controller(
             builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, eisMode)
         }
 
-        // 7. Flash / Torch (+ API 35 strength level when supported)
+        // 7. Flash / Torch (+ API 35 in-session FLASH_STRENGTH_LEVEL when HAL supports torchStrengthMaxLevel > 1)
         if (cap.flash.supported) {
             builder.set(
                 CaptureRequest.FLASH_MODE,
                 if (settings.torchEnabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF
             )
-            if (settings.torchEnabled && cap.flash.strengthControlSupported && Build.VERSION.SDK_INT >= 35) {
+            if (settings.torchEnabled && cap.flash.strengthControlSupported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
                 try {
                     val strength = settings.torchStrength.coerceIn(1, cap.flash.maxStrength)
                     builder.set(CaptureRequest.FLASH_STRENGTH_LEVEL, strength)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    Log.w(TAG, "FLASH_STRENGTH_LEVEL rejected by HAL: ${e.message}")
                 }
             }
         }
@@ -421,7 +590,9 @@ class Camera2Controller(
     }
 
     /**
-     * Converts color temperature in Kelvin (2000K..10000K) into Camera2 RGGB channel gains.
+     * Converts desired color temperature in Kelvin (2000K..10000K) into Camera2 RGGB WB gains.
+     * Lower Kelvin (2500K tungsten) cools the image (higher blue gain, lower red gain);
+     * Higher Kelvin (8000K shade) warms the image (higher red gain, lower blue gain).
      */
     private fun kelvinToRggbGains(kelvin: Int): RggbChannelVector {
         val temp = kelvin.coerceIn(2000, 10000) / 100.0
@@ -431,19 +602,22 @@ class Camera2Controller(
 
         if (temp <= 66.0) {
             r = 255.0
-            g = (99.4708025861 * ln(temp) - 161.1195681661).coerceIn(0.0, 255.0)
-            b = if (temp <= 19.0) 0.0
-            else (138.5177312231 * ln(temp - 10.0) - 305.0447927307).coerceIn(0.0, 255.0)
+            g = (99.4708025861 * ln(temp) - 161.1195681661).coerceIn(1.0, 255.0)
+            b = if (temp <= 19.0) 1.0
+            else (138.5177312231 * ln(temp - 10.0) - 305.0447927307).coerceIn(1.0, 255.0)
         } else {
-            r = (329.698727446 * (temp - 60.0).pow(-0.1332047592)).coerceIn(0.0, 255.0)
-            g = (288.1221695283 * (temp - 60.0).pow(-0.0755148492)).coerceIn(0.0, 255.0)
+            r = (329.698727446 * (temp - 60.0).pow(-0.1332047592)).coerceIn(1.0, 255.0)
+            g = (288.1221695283 * (temp - 60.0).pow(-0.0755148492)).coerceIn(1.0, 255.0)
             b = 255.0
         }
 
-        // Normalize around green = 1.0 and invert color cast to produce WB compensation gains
-        val normG = (g / 255.0).coerceAtLeast(0.25)
-        val gainR = ((r / 255.0) / normG * 1.6).toFloat().coerceIn(0.5f, 4.0f)
-        val gainB = ((b / 255.0) / normG * 1.6).toFloat().coerceIn(0.5f, 4.0f)
+        // Invert blackbody RGB relative to green so WB compensates ambient light of temperature `kelvin`
+        // (baseline ~1.6x sensor WB factor around neutral 5500K-6500K)
+        val normR = (r / 255.0).coerceAtLeast(0.15)
+        val normG = (g / 255.0).coerceAtLeast(0.15)
+        val normB = (b / 255.0).coerceAtLeast(0.15)
+        val gainR = ((normG / normR) * 1.55).toFloat().coerceIn(0.6f, 4.0f)
+        val gainB = ((normG / normB) * 1.55).toFloat().coerceIn(0.6f, 4.0f)
         return RggbChannelVector(gainR, 1.0f, 1.0f, gainB)
     }
 
@@ -469,6 +643,7 @@ class Camera2Controller(
     }
 
     fun closeCamera() {
+        cancelPendingAfReset()
         try {
             captureSession?.stopRepeating()
         } catch (_: Exception) {
@@ -479,6 +654,8 @@ class Camera2Controller(
         }
         captureSession = null
 
+        isHighSpeedSession = false
+        activeHighSpeedRange = null
         try {
             cameraDevice?.close()
         } catch (_: Exception) {

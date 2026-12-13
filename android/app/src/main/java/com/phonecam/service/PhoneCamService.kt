@@ -1,5 +1,6 @@
 package com.phonecam.service
 
+import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -8,14 +9,17 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
 import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
-import android.view.Surface
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
 import com.phonecam.MainActivity
 import com.phonecam.camera.Camera2Controller
 import com.phonecam.camera.CapabilityScanner
@@ -36,6 +40,7 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.util.Locale
 import kotlin.random.Random
 
 data class ServiceUiState(
@@ -54,6 +59,7 @@ data class ServiceUiState(
     val bitrateMbps: Float = 0f,
     val batteryPercent: Int = 100,
     val batteryTempC: Float = 30f,
+    val connectingQrTarget: String? = null,
     val lastError: String? = null
 )
 
@@ -90,9 +96,6 @@ class PhoneCamService : Service(), StreamServerListener {
     @Volatile
     private var authenticated = false
 
-    @Volatile
-    private var localPreviewSurface: Surface? = null
-
     private val streamLock = Any()
 
     override fun onCreate() {
@@ -116,11 +119,31 @@ class PhoneCamService : Service(), StreamServerListener {
                 return START_NOT_STICKY
             }
             else -> {
-                startForeground(NOTIFICATION_ID, buildNotification("PhoneCam hazır — bağlantı bekleniyor"))
+                startForegroundCompat("PhoneCam hazır — bağlantı bekleniyor")
                 ensureServerStarted()
             }
         }
         return START_STICKY
+    }
+
+    private fun startForegroundCompat(text: String) {
+        val notification = buildNotification(text)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            var fgsType = 0
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            }
+            if (fgsType != 0) {
+                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
     }
 
     fun ensureServerStarted() {
@@ -160,7 +183,7 @@ class PhoneCamService : Service(), StreamServerListener {
 
     fun setPinEnabled(enabled: Boolean) {
         val code = if (enabled) {
-            _uiState.value.pinCode.ifEmpty { String.format("%06d", Random.nextInt(0, 1_000_000)) }
+            _uiState.value.pinCode.ifEmpty { String.format(Locale.US, "%06d", Random.nextInt(0, 1_000_000)) }
         } else ""
 
         _uiState.update { it.copy(pinEnabled = enabled, pinCode = code) }
@@ -171,7 +194,7 @@ class PhoneCamService : Service(), StreamServerListener {
     }
 
     fun regeneratePin() {
-        val code = String.format("%06d", Random.nextInt(0, 1_000_000))
+        val code = String.format(Locale.US, "%06d", Random.nextInt(0, 1_000_000))
         _uiState.update { it.copy(pinEnabled = true, pinCode = code) }
         val caps = _uiState.value.capabilities
         if (_uiState.value.serverRunning && caps != null) {
@@ -185,16 +208,41 @@ class PhoneCamService : Service(), StreamServerListener {
         sendStateSync()
     }
 
-    fun setLocalPreviewSurface(surface: Surface?) {
-        localPreviewSurface = surface
+    fun prepareForQrScan() {
+        streamServer?.disconnectClient()
+        stopStreamingInternal()
     }
 
-    override fun onClientConnected(remoteAddress: String) {
-        authenticated = !_uiState.value.pinEnabled
+    fun connectViaPcQr(hosts: List<String>, port: Int, token: String) {
+        ensureServerStarted()
+        val displayName = _uiState.value.capabilities?.device?.displayName ?: Build.MODEL
+        val label = hosts.firstOrNull().orEmpty()
+        _uiState.update { it.copy(connectingQrTarget = "$label:$port", lastError = null) }
+        streamServer?.connectToPc(hosts, port, token, displayName) { errMsg ->
+            _uiState.update {
+                it.copy(
+                    connectingQrTarget = null,
+                    lastError = "$errMsg — PC ve telefonun aynı Wi-Fi ağında olduğundan, PC'de doğru ağ IP'sinin seçili olduğundan ve Windows Güvenlik Duvarı izninin verildiğinden emin olun."
+                )
+            }
+        }
+    }
+
+    fun disconnectClient() {
+        streamServer?.disconnectClient()
+    }
+
+    override fun onServerError(message: String) {
+        _uiState.update { it.copy(serverRunning = false, lastError = message) }
+    }
+
+    override fun onClientConnected(remoteAddress: String, trustedViaQr: Boolean) {
+        authenticated = trustedViaQr || !_uiState.value.pinEnabled
         _uiState.update {
             it.copy(
                 clientConnected = true,
                 clientAddress = remoteAddress,
+                connectingQrTarget = null,
                 lastError = null
             )
         }
@@ -208,6 +256,7 @@ class PhoneCamService : Service(), StreamServerListener {
             it.copy(
                 clientConnected = false,
                 clientAddress = "",
+                connectingQrTarget = null,
                 streaming = false,
                 actualFps = 0f,
                 bitrateMbps = 0f
@@ -255,7 +304,7 @@ class PhoneCamService : Service(), StreamServerListener {
 
     private fun handleHello(json: JSONObject, writer: PacketWriter) {
         val state = _uiState.value
-        if (state.pinEnabled) {
+        if (!authenticated && state.pinEnabled) {
             val providedPin = json.optString("pin", "")
             if (providedPin != state.pinCode) {
                 authenticated = false
@@ -279,24 +328,48 @@ class PhoneCamService : Service(), StreamServerListener {
             val next = sanitizeSettings(prev.merge(paramsObj))
             _uiState.update { it.copy(settings = next, screenDim = next.screenDim) }
 
-            if (!_uiState.value.streaming) {
+            val wasActive = _uiState.value.streaming || videoEncoder != null || audioStreamer != null
+            if (!wasActive) {
                 sendStateSync()
                 return
             }
 
-            if (prev.requiresVideoReconfigure(next)) {
-                startStreamingInternal(next)
-            } else {
-                // Hot-reload live controls without dropping the stream!
+            // Independent Video toggle (camera on/off without interrupting microphone!)
+            if (prev.videoEnabled != next.videoEnabled) {
+                if (next.videoEnabled) {
+                    startVideoLocked(next)
+                } else {
+                    stopVideoLocked()
+                }
+            } else if (next.videoEnabled && prev.requiresVideoReconfigure(next)) {
+                stopVideoLocked()
+                startVideoLocked(next)
+            } else if (next.videoEnabled) {
                 if (prev.bitrateMbps != next.bitrateMbps) {
                     videoEncoder?.updateBitrate(next.bitrateMbps)
                 }
-                if (prev.requiresAudioReconfigure(next)) {
-                    restartAudioLocked(next)
-                }
                 cameraController.applyLiveSettings(next)
-                sendStateSync()
             }
+
+            // Independent Audio toggle / source change (without interrupting camera!)
+            if (prev.requiresAudioReconfigure(next)) {
+                restartAudioLocked(next)
+            }
+
+            val nowStreaming = videoEncoder != null || audioStreamer != null
+            if (nowStreaming) acquireWakeLock() else releaseWakeLock()
+
+            _uiState.update {
+                it.copy(
+                    streaming = nowStreaming,
+                    settings = next,
+                    screenDim = next.screenDim,
+                    actualFps = if (videoEncoder == null) 0f else it.actualFps,
+                    bitrateMbps = if (videoEncoder == null) 0f else it.bitrateMbps
+                )
+            }
+            updateStreamNotification(next, nowStreaming)
+            sendStateSync()
         }
     }
 
@@ -305,61 +378,86 @@ class PhoneCamService : Service(), StreamServerListener {
             stopStreamingInternal()
 
             val settings = sanitizeSettings(requested)
-            val caps = _uiState.value.capabilities ?: return
-            val camCap = caps.cameras.firstOrNull { it.id == settings.cameraId }
-                ?: caps.cameras.firstOrNull()
-                ?: run {
-                    sendError("NO_CAMERA", "No accessible camera found on device.")
-                    return
-                }
-
-            acquireWakeLock()
-
-            try {
-                val enc = VideoEncoder(
-                    width = settings.width,
-                    height = settings.height,
-                    fps = settings.fps,
-                    codecKey = settings.codec,
-                    bitrateMbps = settings.bitrateMbps,
-                    keyframeIntervalSec = settings.keyframeIntervalSec,
-                    onPacket = { flags, tsUs, data, len ->
-                        streamServer?.sendVideo(flags, tsUs, data, len)
-                    },
-                    onError = { msg ->
-                        sendError("ENCODER_ERROR", msg)
-                    }
-                )
-                val encSurface = enc.start()
-                videoEncoder = enc
-
-                val surfaces = mutableListOf(encSurface)
-                val opened = cameraController.openAndStart(settings, camCap, surfaces)
-                if (!opened) {
-                    enc.stop()
-                    videoEncoder = null
-                    releaseWakeLock()
-                    return
-                }
-
-                restartAudioLocked(settings)
-
-                _uiState.update {
-                    it.copy(
-                        streaming = true,
-                        settings = settings,
-                        screenDim = settings.screenDim,
-                        lastError = null
-                    )
-                }
-                updateNotification("Canlı Yayın: ${settings.width}x${settings.height} @ ${settings.fps}fps")
-                sendStateSync()
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to start streaming: ${e.message}", e)
-                sendError("STREAM_START_FAILED", e.message ?: "Failed to start stream")
-                stopStreamingInternal()
+            if (settings.videoEnabled) {
+                startVideoLocked(settings)
             }
+            restartAudioLocked(settings)
+
+            val nowStreaming = videoEncoder != null || audioStreamer != null
+            if (nowStreaming) {
+                acquireWakeLock()
+            } else {
+                releaseWakeLock()
+            }
+
+            _uiState.update {
+                it.copy(
+                    streaming = nowStreaming,
+                    settings = settings,
+                    screenDim = settings.screenDim,
+                    lastError = null
+                )
+            }
+            updateStreamNotification(settings, nowStreaming)
+            sendStateSync()
         }
+    }
+
+    private fun startVideoLocked(settings: CameraSettings) {
+        stopVideoLocked()
+        val caps = _uiState.value.capabilities ?: return
+        val camCap = caps.cameras.firstOrNull { it.id == settings.cameraId }
+            ?: caps.cameras.firstOrNull()
+            ?: run {
+                sendError("NO_CAMERA", "No accessible camera found on device.")
+                return
+            }
+
+        try {
+            val enc = VideoEncoder(
+                width = settings.width,
+                height = settings.height,
+                fps = settings.fps,
+                codecKey = settings.codec,
+                bitrateMbps = settings.bitrateMbps,
+                keyframeIntervalSec = settings.keyframeIntervalSec,
+                onPacket = { flags, tsUs, data, len ->
+                    streamServer?.sendVideo(flags, tsUs, data, len)
+                },
+                onError = { msg ->
+                    sendError("ENCODER_ERROR", msg)
+                }
+            )
+            val encSurface = enc.start()
+            videoEncoder = enc
+
+            val opened = cameraController.openAndStart(settings, camCap, listOf(encSurface))
+            if (!opened) {
+                enc.stop()
+                videoEncoder = null
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start video: ${e.message}", e)
+            sendError("STREAM_START_FAILED", e.message ?: "Failed to start video stream")
+            stopVideoLocked()
+        }
+    }
+
+    private fun stopVideoLocked() {
+        cameraController.closeCamera()
+        videoEncoder?.stop()
+        videoEncoder = null
+    }
+
+    private fun updateStreamNotification(settings: CameraSettings, nowStreaming: Boolean) {
+        val text = when {
+            videoEncoder != null -> "Canlı Yayın: ${settings.width}×${settings.height} @ ${settings.fps}fps"
+            audioStreamer != null -> "Yalnızca Mikrofon Aktif (48 kHz)"
+            nowStreaming -> "PhoneCam Aktif"
+            _uiState.value.clientConnected -> "PC bağlı — yayın duraklatıldı"
+            else -> "PhoneCam hazır — bağlantı bekleniyor"
+        }
+        updateNotification(text)
     }
 
     private fun restartAudioLocked(settings: CameraSettings) {
@@ -367,6 +465,14 @@ class PhoneCamService : Service(), StreamServerListener {
         audioStreamer = null
 
         if (settings.audioEnabled) {
+            val hasAudioPerm = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!hasAudioPerm) {
+                Log.w(TAG, "RECORD_AUDIO permission not granted; skipping audio stream")
+                return
+            }
             val streamer = AudioStreamer(
                 sourceKey = settings.audioSource,
                 channels = settings.audioChannels,
@@ -387,10 +493,7 @@ class PhoneCamService : Service(), StreamServerListener {
             audioStreamer?.stop()
             audioStreamer = null
 
-            cameraController.closeCamera()
-
-            videoEncoder?.stop()
-            videoEncoder = null
+            stopVideoLocked()
 
             releaseWakeLock()
             _uiState.update { it.copy(streaming = false, actualFps = 0f, bitrateMbps = 0f) }
@@ -410,16 +513,31 @@ class PhoneCamService : Service(), StreamServerListener {
             ?: cam.videoProfiles.firstOrNull()
         val width = profile?.width ?: raw.width
         val height = profile?.height ?: raw.height
-        val fps = if (profile != null && profile.fpsList.contains(raw.fps)) {
-            raw.fps
-        } else {
-            profile?.fpsList?.minByOrNull { kotlin.math.abs(it - raw.fps) } ?: 30
-        }
         val codec = if (profile != null && profile.codecs.contains(raw.codec)) {
             raw.codec
         } else {
             profile?.codecs?.firstOrNull() ?: "h264"
         }
+        val validFpsForCodec = profile?.fpsForCodec(codec) ?: listOf(30)
+        val fps = if (validFpsForCodec.contains(raw.fps)) {
+            raw.fps
+        } else {
+            validFpsForCodec.minByOrNull { kotlin.math.abs(it - raw.fps) } ?: 30
+        }
+
+        val focusMode = if (raw.focusMode == "manual" && cam.focus.manualSupported) "manual" else "auto"
+        val exposureMode = if (raw.exposureMode == "manual" && cam.exposure.manualSupported) "manual" else "auto"
+        val awbMode = when {
+            raw.awbMode == "manual" && cam.whiteBalance.manualKelvinSupported -> "manual"
+            cam.whiteBalance.modes.contains(raw.awbMode) -> raw.awbMode
+            else -> cam.whiteBalance.modes.firstOrNull() ?: "auto"
+        }
+        val antiBanding = if (cam.antiBandingModes.contains(raw.antiBanding)) raw.antiBanding
+            else cam.antiBandingModes.firstOrNull() ?: "auto"
+        val noiseReduction = if (cam.noiseReductionModes.contains(raw.noiseReduction)) raw.noiseReduction
+            else cam.noiseReductionModes.firstOrNull() ?: "fast"
+        val edgeMode = if (cam.edgeModes.contains(raw.edgeMode)) raw.edgeMode
+            else cam.edgeModes.firstOrNull() ?: "fast"
 
         return raw.copy(
             cameraId = cam.id,
@@ -428,17 +546,27 @@ class PhoneCamService : Service(), StreamServerListener {
             fps = fps,
             codec = codec,
             zoom = raw.zoom.coerceIn(cam.zoom.min, cam.zoom.max),
+            focusMode = focusMode,
+            afLock = raw.afLock && cam.focus.autoSupported,
+            exposureMode = exposureMode,
             evCompensation = if (cam.exposure.compensationSupported) {
                 raw.evCompensation.coerceIn(cam.exposure.evMin, cam.exposure.evMax)
             } else 0,
+            aeLock = raw.aeLock && cam.exposure.aeLockSupported,
             iso = raw.iso.coerceIn(cam.exposure.isoMin, cam.exposure.isoMax),
             exposureTimeNs = raw.exposureTimeNs.coerceIn(
                 cam.exposure.exposureTimeNsMin,
                 cam.exposure.exposureTimeNsMax
             ),
+            awbMode = awbMode,
+            oisEnabled = raw.oisEnabled && cam.stabilization.oisSupported,
+            eisEnabled = raw.eisEnabled && cam.stabilization.eisSupported,
             manualFocusDistance = raw.manualFocusDistance.coerceIn(0f, cam.focus.minFocusDistance.coerceAtLeast(0f)),
             torchEnabled = raw.torchEnabled && cam.flash.supported,
-            torchStrength = raw.torchStrength.coerceIn(1, cam.flash.maxStrength.coerceAtLeast(1))
+            torchStrength = raw.torchStrength.coerceIn(1, cam.flash.maxStrength.coerceAtLeast(1)),
+            antiBanding = antiBanding,
+            noiseReduction = noiseReduction,
+            edgeMode = edgeMode
         )
     }
 

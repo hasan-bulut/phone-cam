@@ -6,67 +6,138 @@ import android.net.nsd.NsdServiceInfo
 import android.os.Build
 import android.util.Log
 
-class NsdAdvertiser(private val context: Context) {
+class NsdAdvertiser(context: Context) {
     companion object {
         private const val TAG = "NsdAdvertiser"
         const val SERVICE_TYPE = "_phonecam._tcp."
     }
 
+    private data class PendingConfig(val port: Int, val displayName: String, val pinRequired: Boolean)
+
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
-    private var registrationListener: NsdManager.RegistrationListener? = null
-    private var registered = false
+    private val lock = Any()
+    private var activeListener: NsdManager.RegistrationListener? = null
+    private var state = State.IDLE
+    private var pendingStart: PendingConfig? = null
+
+    private enum class State { IDLE, REGISTERING, REGISTERED, UNREGISTERING }
 
     fun start(port: Int, displayName: String, pinRequired: Boolean) {
-        stop()
-        val info = NsdServiceInfo().apply {
-            serviceName = "PhoneCam-${Build.MODEL.take(18)}"
-            serviceType = SERVICE_TYPE
-            this.port = port
-            setAttribute("name", displayName.take(40))
-            setAttribute("model", Build.MODEL.take(32))
-            setAttribute("ver", "1")
-            setAttribute("pin", if (pinRequired) "1" else "0")
-        }
-
-        val listener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                registered = true
-                Log.i(TAG, "NSD service registered: ${serviceInfo.serviceName} on port $port")
+        synchronized(lock) {
+            val cfg = PendingConfig(port, displayName, pinRequired)
+            when (state) {
+                State.IDLE -> registerLocked(cfg)
+                State.REGISTERING, State.REGISTERED -> {
+                    pendingStart = cfg
+                    unregisterLocked()
+                }
+                State.UNREGISTERING -> {
+                    pendingStart = cfg
+                }
             }
-
-            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                registered = false
-                Log.w(TAG, "NSD registration failed: $errorCode")
-            }
-
-            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
-                registered = false
-                Log.i(TAG, "NSD service unregistered")
-            }
-
-            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                Log.w(TAG, "NSD unregistration failed: $errorCode")
-            }
-        }
-
-        registrationListener = listener
-        try {
-            nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
-        } catch (e: Exception) {
-            Log.w(TAG, "registerService exception: ${e.message}")
         }
     }
 
     fun stop() {
-        val listener = registrationListener ?: return
-        registrationListener = null
-        if (registered) {
-            try {
-                nsdManager.unregisterService(listener)
-            } catch (e: Exception) {
-                Log.w(TAG, "unregisterService exception: ${e.message}")
+        synchronized(lock) {
+            pendingStart = null
+            if (state == State.REGISTERING || state == State.REGISTERED) {
+                unregisterLocked()
             }
         }
-        registered = false
+    }
+
+    private fun registerLocked(cfg: PendingConfig) {
+        val info = NsdServiceInfo().apply {
+            serviceName = "PhoneCam-${Build.MODEL.take(18)}"
+            serviceType = SERVICE_TYPE
+            port = cfg.port
+            setAttribute("name", cfg.displayName.take(40))
+            setAttribute("model", Build.MODEL.take(32))
+            setAttribute("ver", "1")
+            setAttribute("pin", if (cfg.pinRequired) "1" else "0")
+        }
+
+        val listener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                synchronized(lock) {
+                    if (activeListener !== this) return
+                    state = State.REGISTERED
+                    Log.i(TAG, "NSD service registered: ${serviceInfo.serviceName} on port ${cfg.port}")
+                    if (pendingStart != null) {
+                        unregisterLocked()
+                    }
+                }
+            }
+
+            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                synchronized(lock) {
+                    if (activeListener !== this) return
+                    activeListener = null
+                    state = State.IDLE
+                    Log.w(TAG, "NSD registration failed: $errorCode")
+                }
+            }
+
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
+                synchronized(lock) {
+                    if (activeListener === this) {
+                        activeListener = null
+                    }
+                    state = State.IDLE
+                    Log.i(TAG, "NSD service unregistered")
+                    val next = pendingStart
+                    pendingStart = null
+                    if (next != null) {
+                        registerLocked(next)
+                    }
+                }
+            }
+
+            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                synchronized(lock) {
+                    if (activeListener === this) {
+                        activeListener = null
+                    }
+                    state = State.IDLE
+                    Log.w(TAG, "NSD unregistration failed: $errorCode")
+                    val next = pendingStart
+                    pendingStart = null
+                    if (next != null) {
+                        registerLocked(next)
+                    }
+                }
+            }
+        }
+
+        activeListener = listener
+        state = State.REGISTERING
+        try {
+            nsdManager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+        } catch (e: Exception) {
+            activeListener = null
+            state = State.IDLE
+            Log.w(TAG, "registerService exception: ${e.message}")
+        }
+    }
+
+    private fun unregisterLocked() {
+        val listener = activeListener ?: run {
+            state = State.IDLE
+            return
+        }
+        state = State.UNREGISTERING
+        try {
+            nsdManager.unregisterService(listener)
+        } catch (e: Exception) {
+            activeListener = null
+            state = State.IDLE
+            Log.w(TAG, "unregisterService exception: ${e.message}")
+            val next = pendingStart
+            pendingStart = null
+            if (next != null) {
+                registerLocked(next)
+            }
+        }
     }
 }

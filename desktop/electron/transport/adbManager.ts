@@ -7,6 +7,7 @@ import { DiscoveredDevice } from '../sharedTypes';
 export class AdbManager extends EventEmitter {
   private adbPath: string | null = null;
   private pollTimer: NodeJS.Timeout | null = null;
+  private isPolling = false;
   private devices: DiscoveredDevice[] = [];
   private forwardedPorts = new Map<string, number>();
   private nextLocalPort = 19876;
@@ -69,6 +70,8 @@ export class AdbManager extends EventEmitter {
   }
 
   async pollNow(): Promise<DiscoveredDevice[]> {
+    if (this.isPolling) return this.devices;
+    this.isPolling = true;
     try {
       const out = await this.execAdb(['devices', '-l']);
       const parsed: DiscoveredDevice[] = [];
@@ -110,6 +113,8 @@ export class AdbManager extends EventEmitter {
         this.emit('devices', []);
       }
       return [];
+    } finally {
+      this.isPolling = false;
     }
   }
 

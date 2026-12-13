@@ -11,6 +11,7 @@ export interface VideoProfile {
   height: number;
   fpsList: number[];
   codecs: string[];
+  fpsByCodec?: Record<string, number[]>;
 }
 
 export interface ZoomCapability {
@@ -58,6 +59,7 @@ export interface FlashCapability {
   supported: boolean;
   strengthControlSupported: boolean;
   maxStrength: number;
+  defaultStrength?: number;
 }
 
 export interface CameraCapability {
@@ -90,6 +92,7 @@ export interface DeviceCapabilities {
 
 export interface CameraSettings {
   cameraId: string;
+  videoEnabled: boolean;
   width: number;
   height: number;
   fps: number;
@@ -156,12 +159,22 @@ export interface CameraPreset {
 
 export interface VirtualCamStatus {
   active: boolean;
-  backend: 'obs' | 'unity' | 'none';
-  availableBackends: Array<'obs' | 'unity'>;
+  backend: 'phonecam' | 'obs' | 'unity' | 'none';
+  availableBackends: Array<'phonecam' | 'obs' | 'unity'>;
+  phonecamDriverInstalled: boolean;
+  audioBridgeActive: boolean;
   width: number;
   height: number;
   fps: number;
   error?: string;
+}
+
+export interface QrPairingInfo {
+  ips: string[];
+  selectedIp: string;
+  port: number;
+  token: string;
+  uri: string;
 }
 
 export interface RecordingStatus {
