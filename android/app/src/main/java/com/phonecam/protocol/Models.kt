@@ -105,13 +105,15 @@ data class WhiteBalanceCapability(
     val modes: List<String>,
     val manualKelvinSupported: Boolean,
     val kelvinMin: Int,
-    val kelvinMax: Int
+    val kelvinMax: Int,
+    val awbLockSupported: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("modes", JSONArray(modes))
         put("manualKelvinSupported", manualKelvinSupported)
         put("kelvinMin", kelvinMin)
         put("kelvinMax", kelvinMax)
+        put("awbLockSupported", awbLockSupported)
     }
 }
 
@@ -120,6 +122,9 @@ data class StabilizationCapability(
     val eisSupported: Boolean,
     val previewEisSupported: Boolean
 ) {
+    val anySupported: Boolean
+        get() = oisSupported || eisSupported
+
     fun toJson(): JSONObject = JSONObject().apply {
         put("oisSupported", oisSupported)
         put("eisSupported", eisSupported)
@@ -131,11 +136,14 @@ data class FlashCapability(
     val supported: Boolean,
     val strengthControlSupported: Boolean,
     val maxStrength: Int,
-    val defaultStrength: Int = 1
+    val defaultStrength: Int = 1,
+    val inSessionStrengthSupported: Boolean = false,
+    val flashPhysicalId: String? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("supported", supported)
         put("strengthControlSupported", strengthControlSupported)
+        put("inSessionStrengthSupported", inSessionStrengthSupported)
         put("maxStrength", maxStrength)
         put("defaultStrength", defaultStrength)
     }
@@ -156,18 +164,25 @@ data class CameraCapability(
     val whiteBalance: WhiteBalanceCapability,
     val stabilization: StabilizationCapability,
     val flash: FlashCapability,
-    val antiBandingModes: List<String>,
-    val noiseReductionModes: List<String>,
-    val edgeModes: List<String>
+    val isPhysicalSubCamera: Boolean = false,
+    val parentLogicalId: String? = null,
+    val equivFocalMm: Int? = null,
+    val apertures: List<Float> = emptyList(),
+    val sensorMp: Float? = null
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
         put("id", id)
         put("facing", facing)
         put("label", label)
         put("isLogicalMultiCamera", isLogicalMultiCamera)
+        put("isPhysicalSubCamera", isPhysicalSubCamera)
+        if (parentLogicalId != null) put("parentLogicalId", parentLogicalId)
         put("hardwareLevel", hardwareLevel)
         put("sensorOrientation", sensorOrientation)
         put("focalLengths", JSONArray().apply { focalLengths.forEach { put(it.toDouble()) } })
+        if (equivFocalMm != null) put("equivFocalMm", equivFocalMm)
+        put("apertures", JSONArray().apply { apertures.forEach { put(it.toDouble()) } })
+        if (sensorMp != null) put("sensorMp", sensorMp.toDouble())
         put("videoProfiles", JSONArray().apply { videoProfiles.forEach { put(it.toJson()) } })
         put("zoom", zoom.toJson())
         put("focus", focus.toJson())
@@ -175,9 +190,6 @@ data class CameraCapability(
         put("whiteBalance", whiteBalance.toJson())
         put("stabilization", stabilization.toJson())
         put("flash", flash.toJson())
-        put("antiBandingModes", JSONArray(antiBandingModes))
-        put("noiseReductionModes", JSONArray(noiseReductionModes))
-        put("edgeModes", JSONArray(edgeModes))
     }
 }
 
@@ -205,7 +217,6 @@ data class CameraSettings(
     val fps: Int = 30,
     val codec: String = "h264",
     val bitrateMbps: Float = 16f,
-    val keyframeIntervalSec: Int = 1,
     val audioEnabled: Boolean = true,
     val audioSource: String = "camcorder",
     val audioChannels: Int = 1,
@@ -218,18 +229,15 @@ data class CameraSettings(
     val aeLock: Boolean = false,
     val iso: Int = 200,
     val exposureTimeNs: Long = 16_666_666L,
-    val awbMode: String = "auto", // auto | incandescent | fluorescent | daylight | cloudy | twilight | shade | manual
+    val awbMode: String = "auto", // auto | daylight | cloudy | incandescent | fluorescent | manual
+    val awbLock: Boolean = false,
     val kelvin: Int = 5500,
-    val oisEnabled: Boolean = true,
-    val eisEnabled: Boolean = true,
+    val aperture: Float = 0f,
+    val stabilizationEnabled: Boolean = true,
     val torchEnabled: Boolean = false,
     val torchStrength: Int = 1,
-    val antiBanding: String = "auto", // auto | 50hz | 60hz | off
-    val noiseReduction: String = "fast", // off | fast | high_quality
-    val edgeMode: String = "fast", // off | fast | high_quality
     val rotation: Int = 0, // 0 | 90 | 180 | 270
     val mirrorH: Boolean = false,
-    val mirrorV: Boolean = false,
     val screenDim: Boolean = false
 ) {
     fun toJson(): JSONObject = JSONObject().apply {
@@ -240,7 +248,6 @@ data class CameraSettings(
         put("fps", fps)
         put("codec", codec)
         put("bitrateMbps", bitrateMbps.toDouble())
-        put("keyframeIntervalSec", keyframeIntervalSec)
         put("audioEnabled", audioEnabled)
         put("audioSource", audioSource)
         put("audioChannels", audioChannels)
@@ -254,27 +261,24 @@ data class CameraSettings(
         put("iso", iso)
         put("exposureTimeNs", exposureTimeNs)
         put("awbMode", awbMode)
+        put("awbLock", awbLock)
         put("kelvin", kelvin)
-        put("oisEnabled", oisEnabled)
-        put("eisEnabled", eisEnabled)
+        put("aperture", aperture.toDouble())
+        put("stabilizationEnabled", stabilizationEnabled)
         put("torchEnabled", torchEnabled)
         put("torchStrength", torchStrength)
-        put("antiBanding", antiBanding)
-        put("noiseReduction", noiseReduction)
-        put("edgeMode", edgeMode)
         put("rotation", rotation)
         put("mirrorH", mirrorH)
-        put("mirrorV", mirrorV)
         put("screenDim", screenDim)
     }
 
     fun requiresVideoReconfigure(next: CameraSettings): Boolean {
-        return cameraId != next.cameraId ||
+        return videoEnabled != next.videoEnabled ||
+            cameraId != next.cameraId ||
             width != next.width ||
             height != next.height ||
             fps != next.fps ||
-            codec != next.codec ||
-            keyframeIntervalSec != next.keyframeIntervalSec
+            codec != next.codec
     }
 
     fun requiresAudioReconfigure(next: CameraSettings): Boolean {
@@ -291,8 +295,7 @@ data class CameraSettings(
             height = if (json.has("height")) json.getInt("height") else height,
             fps = if (json.has("fps")) json.getInt("fps") else fps,
             codec = if (json.has("codec")) json.getString("codec").lowercase() else codec,
-            bitrateMbps = if (json.has("bitrateMbps")) json.getDouble("bitrateMbps").toFloat().coerceIn(1f, 120f) else bitrateMbps,
-            keyframeIntervalSec = if (json.has("keyframeIntervalSec")) json.getInt("keyframeIntervalSec").coerceIn(1, 10) else keyframeIntervalSec,
+            bitrateMbps = if (json.has("bitrateMbps")) json.getDouble("bitrateMbps").toFloat().coerceIn(1f, 160f) else bitrateMbps,
             audioEnabled = if (json.has("audioEnabled")) json.getBoolean("audioEnabled") else audioEnabled,
             audioSource = if (json.has("audioSource")) json.getString("audioSource") else audioSource,
             audioChannels = if (json.has("audioChannels")) json.getInt("audioChannels").coerceIn(1, 2) else audioChannels,
@@ -306,17 +309,14 @@ data class CameraSettings(
             iso = if (json.has("iso")) json.getInt("iso") else iso,
             exposureTimeNs = if (json.has("exposureTimeNs")) json.getLong("exposureTimeNs") else exposureTimeNs,
             awbMode = if (json.has("awbMode")) json.getString("awbMode") else awbMode,
+            awbLock = if (json.has("awbLock")) json.getBoolean("awbLock") else awbLock,
             kelvin = if (json.has("kelvin")) json.getInt("kelvin").coerceIn(2000, 10000) else kelvin,
-            oisEnabled = if (json.has("oisEnabled")) json.getBoolean("oisEnabled") else oisEnabled,
-            eisEnabled = if (json.has("eisEnabled")) json.getBoolean("eisEnabled") else eisEnabled,
+            aperture = if (json.has("aperture")) json.getDouble("aperture").toFloat().coerceAtLeast(0f) else aperture,
+            stabilizationEnabled = if (json.has("stabilizationEnabled")) json.getBoolean("stabilizationEnabled") else stabilizationEnabled,
             torchEnabled = if (json.has("torchEnabled")) json.getBoolean("torchEnabled") else torchEnabled,
             torchStrength = if (json.has("torchStrength")) json.getInt("torchStrength").coerceAtLeast(1) else torchStrength,
-            antiBanding = if (json.has("antiBanding")) json.getString("antiBanding") else antiBanding,
-            noiseReduction = if (json.has("noiseReduction")) json.getString("noiseReduction") else noiseReduction,
-            edgeMode = if (json.has("edgeMode")) json.getString("edgeMode") else edgeMode,
             rotation = if (json.has("rotation")) json.getInt("rotation") else rotation,
             mirrorH = if (json.has("mirrorH")) json.getBoolean("mirrorH") else mirrorH,
-            mirrorV = if (json.has("mirrorV")) json.getBoolean("mirrorV") else mirrorV,
             screenDim = if (json.has("screenDim")) json.getBoolean("screenDim") else screenDim
         )
     }
@@ -327,7 +327,6 @@ data class CameraSettings(
                 ?: capabilities.cameras.firstOrNull()
                 ?: return CameraSettings()
 
-            // Pick a clean default (prefer 1080p @ 30/60, otherwise highest available)
             val preferredProfile = cam.videoProfiles.firstOrNull { it.width == 1920 && it.height == 1080 }
                 ?: cam.videoProfiles.firstOrNull()
             val width = preferredProfile?.width ?: 1280
@@ -343,15 +342,15 @@ data class CameraSettings(
                 height = height,
                 fps = fps,
                 codec = codec,
-                bitrateMbps = if (width >= 3840) 40f else if (width >= 1920) 16f else 8f,
+                bitrateMbps = if (width >= 7680) 80f else if (width >= 3840) 40f else if (width >= 1920) 16f else 8f,
                 zoom = 1.0f.coerceIn(cam.zoom.min, cam.zoom.max),
                 iso = 200.coerceIn(cam.exposure.isoMin, cam.exposure.isoMax),
                 exposureTimeNs = 16_666_666L.coerceIn(
                     cam.exposure.exposureTimeNsMin,
                     cam.exposure.exposureTimeNsMax
                 ),
-                oisEnabled = cam.stabilization.oisSupported,
-                eisEnabled = cam.stabilization.eisSupported,
+                aperture = cam.apertures.firstOrNull() ?: 0f,
+                stabilizationEnabled = cam.stabilization.anySupported,
                 torchStrength = cam.flash.defaultStrength.coerceIn(1, cam.flash.maxStrength.coerceAtLeast(1))
             )
         }

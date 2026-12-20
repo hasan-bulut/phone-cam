@@ -1,11 +1,13 @@
 import React from 'react';
 import {
+  Activity,
   BatteryCharging,
   BatteryMedium,
   Camera,
   CircleDot,
   Eye,
   EyeOff,
+  Gauge,
   Globe,
   Mic,
   MicOff,
@@ -13,10 +15,10 @@ import {
   Moon,
   Power,
   Thermometer,
+  Usb,
   Video,
   VideoOff,
   Wifi,
-  Usb,
 } from 'lucide-react';
 import {
   CameraSettings,
@@ -76,71 +78,103 @@ export const TopBar: React.FC<TopBarProps> = ({
     return `${m}:${s}`;
   };
 
+  const formatSizeMb = (bytes: number) => {
+    if (bytes <= 0) return '';
+    const mb = bytes / (1024 * 1024);
+    return mb >= 100 ? `${Math.round(mb)} MB` : `${mb.toFixed(1)} MB`;
+  };
+
+  const tempColor =
+    telemetry && telemetry.batteryTempC >= 44
+      ? 'text-rose-400'
+      : telemetry && telemetry.batteryTempC >= 40
+        ? 'text-amber-300'
+        : 'text-slate-300';
+
   return (
-    <header className="h-14 shrink-0 bg-[#111827] border-b border-[#243047] px-4 flex items-center justify-between gap-2">
-      {/* Left: Brand & Active Device */}
-      <div className="flex items-center gap-2.5 min-w-0">
+    <header className="h-14 shrink-0 bg-[#111827] border-b border-[#243047] px-4 flex items-center justify-between gap-2 overflow-x-auto">
+      {/* Left: Brand + Device + Live Technical Telemetry Pills */}
+      <div className="flex items-center gap-2 min-w-0">
         <div className="w-8 h-8 rounded-lg bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
           <Video className="w-4 h-4 text-sky-400" />
         </div>
-        <div className="flex flex-col leading-tight min-w-0">
+        <div className="flex flex-col leading-tight min-w-0 mr-1">
           <span className="font-bold text-sm tracking-tight text-white">{t.appTitle}</span>
-          <span className="text-[11px] text-slate-400 truncate max-w-[180px]">
-            {capabilities?.device.displayName || connection.targetLabel || t.disconnected}
+          <span className="text-[11px] text-slate-400 truncate max-w-[190px]">
+            {capabilities
+              ? `${capabilities.device.displayName} · Android ${capabilities.device.androidVersion}`
+              : connection.targetLabel || t.disconnected}
           </span>
         </div>
 
         {isConnected && (
-          <div className="flex items-center gap-1.5 ml-1 px-2 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-semibold shrink-0">
-            {connection.transport === 'usb' ? <Usb className="w-3 h-3" /> : <Wifi className="w-3 h-3" />}
-            <span>{connection.state === 'streaming' ? t.streaming : t.connected}</span>
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-semibold font-mono shrink-0">
+            {connection.transport === 'usb' ? <Usb className="w-3.5 h-3.5" /> : <Wifi className="w-3.5 h-3.5" />}
+            <span>{connection.transport === 'usb' ? 'USB' : 'Wi-Fi'}</span>
+            {typeof telemetry?.latencyMs === 'number' && (
+              <span className="text-emerald-200/90">· {Math.round(telemetry.latencyMs)} ms</span>
+            )}
+          </div>
+        )}
+
+        {isConnected && settings && (
+          <div className="hidden lg:flex items-center gap-1.5">
+            {/* Resolution & Codec Pill */}
+            <div className="px-2.5 py-1 rounded-full bg-[#182133] border border-[#243047] text-[11px] font-mono text-sky-300 font-semibold shrink-0">
+              {settings.videoEnabled
+                ? `${settings.width}×${settings.height} · ${settings.codec.toUpperCase()}`
+                : settings.audioEnabled
+                  ? '48 kHz PCM'
+                  : t.cameraOff}
+            </div>
+
+            {/* Live / Target FPS Pill */}
+            {settings.videoEnabled && (
+              <div className="px-2.5 py-1 rounded-full bg-[#182133] border border-[#243047] text-[11px] font-mono text-slate-200 flex items-center gap-1 shrink-0">
+                <Activity className="w-3 h-3 text-emerald-400" />
+                <span>
+                  {telemetry ? telemetry.actualFps.toFixed(1) : settings.fps} / {settings.fps} FPS
+                </span>
+              </div>
+            )}
+
+            {/* Live Bitrate Pill */}
+            {settings.videoEnabled && (
+              <div className="px-2.5 py-1 rounded-full bg-[#182133] border border-[#243047] text-[11px] font-mono text-slate-200 flex items-center gap-1 shrink-0">
+                <Gauge className="w-3 h-3 text-sky-400" />
+                <span>
+                  {telemetry && telemetry.bitrateMbps > 0
+                    ? `${telemetry.bitrateMbps.toFixed(1)} Mbps`
+                    : `${settings.bitrateMbps} Mbps`}
+                </span>
+              </div>
+            )}
+          </div>
+        )}
+
+        {isConnected && telemetry && (
+          <div className="hidden md:flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[#182133] border border-[#243047] text-[11px] font-mono text-slate-300 shrink-0">
+            {telemetry.batteryCharging ? (
+              <BatteryCharging className="w-3.5 h-3.5 text-emerald-400" />
+            ) : (
+              <BatteryMedium className="w-3.5 h-3.5 text-amber-300" />
+            )}
+            <span>%{telemetry.batteryPercent}</span>
+            {telemetry.batteryTempC > 0 && (
+              <>
+                <span className="text-slate-600">·</span>
+                <Thermometer className={`w-3 h-3 ${tempColor}`} />
+                <span className={tempColor}>{telemetry.batteryTempC.toFixed(1)}°C</span>
+              </>
+            )}
           </div>
         )}
       </div>
-
-      {/* Center: Live Telemetry Pills */}
-      {isConnected && settings && (
-        <div className="hidden 2xl:flex items-center gap-1.5 text-xs font-mono">
-          <div className="px-2 py-1 rounded-md bg-[#182133] border border-[#243047] text-sky-300">
-            {settings.videoEnabled ? `${settings.width}×${settings.height}` : t.cameraOff}
-          </div>
-          {settings.videoEnabled && (
-            <div className="px-2 py-1 rounded-md bg-[#182133] border border-[#243047] text-slate-200">
-              {telemetry ? `${telemetry.actualFps.toFixed(0)} / ${settings.fps} FPS` : `${settings.fps} FPS`}
-            </div>
-          )}
-          {telemetry && (
-            <>
-              {settings.videoEnabled && (
-                <div className="px-2 py-1 rounded-md bg-[#182133] border border-[#243047] text-slate-200">
-                  {telemetry.bitrateMbps.toFixed(1)} Mbps
-                </div>
-              )}
-              {telemetry.latencyMs !== undefined && (
-                <div className="px-2 py-1 rounded-md bg-[#182133] border border-[#243047] text-emerald-300">
-                  {telemetry.latencyMs} ms
-                </div>
-              )}
-              <div className="px-2 py-1 rounded-md bg-[#182133] border border-[#243047] text-slate-300 flex items-center gap-1">
-                {telemetry.batteryCharging ? (
-                  <BatteryCharging className="w-3.5 h-3.5 text-emerald-400" />
-                ) : (
-                  <BatteryMedium className="w-3.5 h-3.5 text-amber-300" />
-                )}
-                <span>{telemetry.batteryPercent}%</span>
-                <Thermometer className="w-3.5 h-3.5 text-slate-400 ml-0.5" />
-                <span>{telemetry.batteryTempC.toFixed(0)}°C</span>
-              </div>
-            </>
-          )}
-        </div>
-      )}
 
       {/* Right: Studio Quick Actions */}
       <div className="flex items-center gap-1.5 shrink-0">
         {isConnected && settings && (
           <>
-            {/* Camera On/Off (enables Audio-Only Mic mode!) */}
             <button
               onClick={onToggleCamera}
               title={settings.videoEnabled ? t.cameraOn : t.cameraOff}
@@ -153,20 +187,18 @@ export const TopBar: React.FC<TopBarProps> = ({
               {settings.videoEnabled ? <Video className="w-3.5 h-3.5" /> : <VideoOff className="w-3.5 h-3.5" />}
             </button>
 
-            {/* Mic On/Off */}
             <button
               onClick={onToggleMic}
               title={settings.audioEnabled ? t.micActive : t.micOff}
               className={`h-8 px-2.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition ${
                 settings.audioEnabled
-                  ? 'bg-[#182133] hover:bg-[#22304a] text-emerald-300 border-emerald-500/35'
+                  ? 'bg-[#182133] hover:bg-[#223047] text-emerald-300 border-emerald-500/35'
                   : 'bg-[#182133] hover:bg-[#22304a] text-slate-400 border-[#243047]'
               }`}
             >
               {settings.audioEnabled ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
             </button>
 
-            {/* Desktop Preview On/Off */}
             <button
               onClick={onTogglePreview}
               title={previewEnabled ? t.previewOn : t.previewOff}
@@ -181,38 +213,47 @@ export const TopBar: React.FC<TopBarProps> = ({
 
             <div className="w-px h-5 bg-[#243047] mx-0.5" />
 
-            {/* Virtual Camera */}
             <button
               onClick={onToggleVcam}
-              className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition ${
+              disabled={!vcamStatus.driverInstalled && !vcamStatus.active}
+              title={
+                !vcamStatus.driverInstalled && !vcamStatus.active
+                  ? t.vcamNeedDriver
+                  : vcamStatus.active
+                    ? `${t.stopVirtualCam} (${vcamStatus.width}×${vcamStatus.height}@${vcamStatus.fps})`
+                    : t.startVirtualCam
+              }
+              className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 border transition whitespace-nowrap shrink-0 disabled:opacity-40 ${
                 vcamStatus.active
-                  ? 'bg-sky-500 text-slate-950 shadow-sm shadow-sky-500/30'
-                  : 'bg-[#182133] hover:bg-[#22304a] text-slate-200 border border-[#243047]'
+                  ? 'bg-sky-500 hover:bg-sky-400 text-slate-950 border-sky-400 shadow-sm shadow-sky-500/30'
+                  : 'bg-[#182133] hover:bg-[#22304a] text-slate-200 border-[#243047]'
               }`}
             >
-              <MonitorPlay className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">{vcamStatus.active ? t.virtualCamOn : t.virtualCam}</span>
+              <MonitorPlay className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden lg:inline">
+                {vcamStatus.active ? t.virtualCamOn : t.virtualCam}
+              </span>
             </button>
 
-            {/* Record */}
             <button
               onClick={onToggleRecord}
               disabled={!settings.videoEnabled && !recordingStatus.recording}
               className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40 ${
                 recordingStatus.recording
-                  ? 'bg-rose-600 hover:bg-rose-500 text-white animate-pulse'
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white animate-pulse font-mono'
                   : 'bg-[#182133] hover:bg-[#22304a] text-slate-200 border border-[#243047]'
               }`}
             >
               <CircleDot className="w-3.5 h-3.5" />
-              <span className="hidden lg:inline">
+              <span className="hidden xl:inline">
                 {recordingStatus.recording
-                  ? `${t.stopRecord} (${formatDuration(recordingStatus.durationSec)})`
+                  ? `${formatDuration(recordingStatus.durationSec)}${
+                      recordingStatus.sizeBytes > 0 ? ` · ${formatSizeMb(recordingStatus.sizeBytes)}` : ''
+                    }`
                   : t.record}
               </span>
             </button>
 
-            {/* Snapshot */}
             <button
               onClick={onSnapshot}
               disabled={!settings.videoEnabled || !previewEnabled}
@@ -222,7 +263,6 @@ export const TopBar: React.FC<TopBarProps> = ({
               <Camera className="w-3.5 h-3.5" />
             </button>
 
-            {/* Dim phone screen */}
             <button
               onClick={onToggleScreenDim}
               title={t.screenDim}
@@ -235,7 +275,6 @@ export const TopBar: React.FC<TopBarProps> = ({
               <Moon className="w-3.5 h-3.5" />
             </button>
 
-            {/* Disconnect */}
             <button
               onClick={onDisconnect}
               title={t.disconnect}

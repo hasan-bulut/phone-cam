@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Crosshair, Eye, EyeOff, Grid3x3, Maximize2, Mic, Minimize2, Video, VideoOff } from 'lucide-react';
+import { Eye, EyeOff, Mic, Video, VideoOff } from 'lucide-react';
 import { CameraCapability, CameraSettings, TelemetryData } from '../types';
 import { Lang, translations } from '../i18n';
 
@@ -9,6 +9,7 @@ interface VideoCanvasProps {
   activeCamera: CameraCapability | null;
   settings: CameraSettings;
   telemetry: TelemetryData | null;
+  decodedDimensions: { width: number; height: number } | null;
   decoderError: string | null;
   hasFrames: boolean;
   previewEnabled: boolean;
@@ -18,12 +19,40 @@ interface VideoCanvasProps {
   onTapFocus: (x: number, y: number) => void;
 }
 
+function formatShutterNs(ns: number): string {
+  if (!ns || ns <= 0) return '-';
+  const sec = ns / 1_000_000_000;
+  if (sec >= 0.4) return `${sec.toFixed(1)}s`;
+  const denom = Math.max(1, Math.round(1 / sec));
+  return `1/${denom}s`;
+}
+
+function formatAfShort(afState: string | undefined, settings: CameraSettings): string {
+  if (settings.focusMode === 'manual') {
+    return `MF ${settings.manualFocusDistance.toFixed(2)}D`;
+  }
+  if (settings.afLock) return 'AF-L';
+  switch (afState) {
+    case 'FOCUSED_LOCKED':
+    case 'PASSIVE_FOCUSED':
+      return 'AF OK';
+    case 'SCANNING':
+    case 'ACTIVE_SCAN':
+      return 'AF...';
+    case 'NOT_FOCUSED':
+      return 'AF !';
+    default:
+      return 'AF';
+  }
+}
+
 export const VideoCanvas: React.FC<VideoCanvasProps> = ({
   lang,
   canvasRef,
   activeCamera,
   settings,
   telemetry,
+  decodedDimensions,
   decoderError,
   hasFrames,
   previewEnabled,
@@ -33,19 +62,11 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
   onTapFocus,
 }) => {
   const t = translations[lang];
-  const stageRef = useRef<HTMLDivElement | null>(null);
   const reticleTimerRef = useRef<number | null>(null);
-  const [showGrid, setShowGrid] = useState(false);
-  const [isFullscreen, setIsFullscreen] = useState(false);
   const [focusReticle, setFocusReticle] = useState<{ xPct: number; yPct: number; id: number } | null>(null);
 
   useEffect(() => {
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement));
-    };
-    document.addEventListener('fullscreenchange', onFsChange);
     return () => {
-      document.removeEventListener('fullscreenchange', onFsChange);
       if (reticleTimerRef.current !== null) {
         window.clearTimeout(reticleTimerRef.current);
       }
@@ -74,34 +95,53 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
     reticleTimerRef.current = window.setTimeout(() => {
       setFocusReticle(null);
       reticleTimerRef.current = null;
-    }, 1500);
-  };
-
-  const toggleFullscreen = () => {
-    if (!stageRef.current) return;
-    if (!document.fullscreenElement) {
-      void stageRef.current.requestFullscreen();
-    } else {
-      void document.exitFullscreen();
-    }
+    }, 1400);
   };
 
   const rotated90 = settings.rotation === 90 || settings.rotation === 270;
   const displayW = rotated90 ? settings.height : settings.width;
   const displayH = rotated90 ? settings.width : settings.height;
 
-  const formatShutter = (ns: number) => {
-    if (!ns || ns <= 0) return '—';
-    const sec = ns / 1_000_000_000;
-    return sec >= 0.5 ? `${sec.toFixed(1)}s` : `1/${Math.round(1 / sec)}`;
+  const formatQualityShort = (w: number, h: number) => {
+    const maxDim = Math.max(w, h);
+    if (maxDim >= 7680) return '8K';
+    if (maxDim >= 5760) return '6K';
+    if (maxDim >= 5120) return '5K';
+    if (maxDim === 4096) return '4K DCI';
+    if (maxDim >= 3840) return '4K';
+    if (maxDim >= 2560) return '2K';
+    if (maxDim >= 1920) return '1080p';
+    if (maxDim >= 1280) return '720p';
+    return `${Math.min(w, h)}p`;
   };
 
+  const liveIso =
+    settings.exposureMode === 'manual'
+      ? settings.iso
+      : telemetry && telemetry.activeIso > 0
+        ? telemetry.activeIso
+        : 0;
+
+  const liveExpNs =
+    settings.exposureMode === 'manual'
+      ? settings.exposureTimeNs
+      : telemetry && telemetry.activeExposureTimeNs > 0
+        ? telemetry.activeExposureTimeNs
+        : 0;
+
+  const activeAperture =
+    settings.aperture && settings.aperture > 0
+      ? settings.aperture
+      : activeCamera?.apertures && activeCamera.apertures.length > 0
+        ? activeCamera.apertures[0]
+        : null;
+
+  const actualW = decodedDimensions?.width || displayW;
+  const actualH = decodedDimensions?.height || displayH;
+
   return (
-    <div
-      ref={stageRef}
-      className="flex-1 relative bg-[#05070D] flex items-center justify-center overflow-hidden p-4"
-    >
-      {/* Mode A: Phone Camera Transmission is OFF (Audio-Only Mic Mode) */}
+    <div className="flex-1 relative bg-[#05070D] flex items-center justify-center overflow-hidden p-4">
+      {/* Mode A: Phone Camera Off (Audio / Flashlight Only Mode) */}
       {!settings.videoEnabled ? (
         <div className="max-w-md w-full rounded-2xl bg-[#111827] border border-[#243047] p-8 flex flex-col items-center text-center gap-4 shadow-2xl">
           <div className="w-16 h-16 rounded-2xl bg-rose-500/15 border border-rose-500/30 flex items-center justify-center">
@@ -109,16 +149,16 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
           </div>
           <div className="space-y-1">
             <div className="text-base font-bold text-white">{t.cameraOffTitle}</div>
-            <div className="text-xs text-slate-400">{t.cameraOffSubtitle}</div>
+            <div className="text-xs text-slate-400 leading-relaxed">{t.cameraOffSubtitle}</div>
           </div>
 
           {settings.audioEnabled && (
             <div className="w-full space-y-2 pt-2">
               <div className="flex items-center justify-center gap-2 text-xs text-emerald-300 font-semibold">
                 <Mic className="w-4 h-4" />
-                <span>{t.micActive} (48 kHz)</span>
+                <span>{t.micActive} · 48 kHz {settings.audioChannels === 2 ? 'Stereo' : 'Mono'}</span>
               </div>
-              <div className="h-3 rounded-full bg-[#090D16] overflow-hidden border border-[#243047]">
+              <div className="h-2.5 rounded-full bg-[#090D16] overflow-hidden border border-[#243047]">
                 <div
                   className="h-full bg-gradient-to-r from-emerald-400 via-sky-400 to-amber-400 transition-all duration-75"
                   style={{ width: `${audioVuLevel}%` }}
@@ -136,18 +176,14 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
           </button>
         </div>
       ) : !previewEnabled ? (
-        /* Mode B: Desktop Preview Hidden (GPU Saver while streaming continues) */
+        /* Mode B: Desktop Preview Hidden */
         <div className="max-w-md w-full rounded-2xl bg-[#111827] border border-[#243047] p-8 flex flex-col items-center text-center gap-4 shadow-2xl">
           <div className="w-16 h-16 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center">
             <EyeOff className="w-8 h-8 text-amber-400" />
           </div>
           <div className="space-y-1">
             <div className="text-base font-bold text-white">{t.previewOffTitle}</div>
-            <div className="text-xs text-slate-400">{t.previewOffSubtitle}</div>
-          </div>
-          <div className="text-xs font-mono text-sky-300 bg-[#090D16] px-3 py-1.5 rounded-lg border border-[#243047]">
-            {settings.width}×{settings.height} @ {telemetry ? telemetry.actualFps.toFixed(0) : settings.fps} FPS
-            {telemetry ? ` · ${telemetry.bitrateMbps.toFixed(1)} Mbps` : ''}
+            <div className="text-xs text-slate-400 leading-relaxed">{t.previewOffSubtitle}</div>
           </div>
           <button
             onClick={onTogglePreview}
@@ -158,44 +194,31 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
           </button>
         </div>
       ) : (
-        /* Mode C: Live GPU Canvas */
+        /* Mode C: Live Video Canvas */
         <div className="relative max-w-full max-h-full flex items-center justify-center">
           <canvas
             ref={canvasRef}
             onClick={handleCanvasClick}
-            className={`max-w-full max-h-[calc(100vh-110px)] rounded-xl bg-black shadow-2xl border border-[#1E293B] object-contain ${
+            className={`max-w-full max-h-[calc(100vh-110px)] rounded-xl bg-black shadow-2xl border border-[#1E293B] block ${
               canTapFocus ? 'cursor-crosshair' : 'cursor-default'
             }`}
             style={{
               aspectRatio: `${displayW} / ${displayH}`,
-              minWidth: rotated90 ? 220 : 420,
+              ...(hasFrames ? {} : { minWidth: rotated90 ? 220 : 420 }),
             }}
           />
 
           {!hasFrames && (
-            <div className="absolute inset-0 rounded-xl bg-gradient-to-br from-[#0F172A] via-[#090D16] to-[#0C192C] flex flex-col items-center justify-center gap-3 pointer-events-none border border-[#243047]">
-              <Crosshair className="w-10 h-10 text-sky-400/60" />
-              <div className="text-sm font-semibold text-slate-200">
-                {settings.width}×{settings.height} @ {settings.fps} FPS · {settings.codec.toUpperCase()}
-              </div>
-              <div className="text-xs text-slate-400">
-                {activeCamera?.label} · {settings.zoom.toFixed(1)}x Zoom
+            <div className="absolute inset-0 rounded-xl bg-gradient-to-br from-[#0F172A] via-[#090D16] to-[#0C192C] flex flex-col items-center justify-center gap-2.5 pointer-events-none border border-[#243047]">
+              <Video className="w-9 h-9 text-sky-400/70 animate-pulse" />
+              <div className="text-sm font-semibold text-slate-200 font-mono">
+                {formatQualityShort(settings.width, settings.height)} ({settings.width}×{settings.height}) · {settings.fps} FPS · {settings.codec.toUpperCase()}
               </div>
               {decoderError && (
                 <div className="text-xs text-rose-400 bg-rose-950/60 px-3 py-1.5 rounded-lg border border-rose-500/30 max-w-md text-center">
                   {decoderError}
                 </div>
               )}
-            </div>
-          )}
-
-          {showGrid && (
-            <div className="absolute inset-0 pointer-events-none rounded-xl overflow-hidden">
-              <div className="w-full h-full grid grid-cols-3 grid-rows-3">
-                {Array.from({ length: 9 }).map((_, idx) => (
-                  <div key={idx} className="border border-white/15" />
-                ))}
-              </div>
             </div>
           )}
 
@@ -209,57 +232,46 @@ export const VideoCanvas: React.FC<VideoCanvasProps> = ({
         </div>
       )}
 
-      {/* Bottom HUD Bar */}
+      {/* Live Technical Camera HUD */}
       {settings.videoEnabled && (
-        <div className="absolute bottom-5 left-5 right-5 flex items-center justify-between pointer-events-none">
-          <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-black/65 backdrop-blur-md border border-white/10 text-[11px] font-mono text-slate-200">
-            <span className="text-sky-400 font-bold">{settings.zoom.toFixed(1)}x</span>
-            <span className="text-slate-600">|</span>
-            <span>ISO {telemetry?.activeIso || settings.iso}</span>
-            <span className="text-slate-600">|</span>
-            <span>{formatShutter(telemetry?.activeExposureTimeNs || settings.exposureTimeNs)}</span>
-            <span className="text-slate-600">|</span>
-            <span>{settings.awbMode === 'manual' ? `${settings.kelvin}K` : settings.awbMode.toUpperCase()}</span>
-            {telemetry?.afState && (
+        <div className="absolute bottom-5 left-5 right-5 flex items-center pointer-events-none">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 px-3 py-1.5 rounded-lg bg-black/70 backdrop-blur-md border border-white/10 text-[11px] font-mono text-slate-200">
+            <span className="font-bold text-sky-300">
+              {formatQualityShort(actualW, actualH)} {actualW}×{actualH}
+            </span>
+            <span className="text-slate-500">·</span>
+            <span className="text-white font-semibold">{settings.codec.toUpperCase()}</span>
+            <span className="text-slate-500">·</span>
+            <span>{settings.zoom.toFixed(1)}x</span>
+            {activeAperture && (
               <>
-                <span className="text-slate-600">|</span>
-                <span className="text-emerald-300">{telemetry.afState}</span>
+                <span className="text-slate-500">·</span>
+                <span className="text-slate-300">f/{activeAperture.toFixed(1)}</span>
               </>
             )}
-          </div>
-
-          <div className="flex items-center gap-1.5 pointer-events-auto">
-            <button
-              onClick={onTogglePreview}
-              title={previewEnabled ? t.previewOn : t.previewOff}
-              className={`h-8 px-2.5 rounded-lg text-xs flex items-center gap-1.5 backdrop-blur-md border transition ${
-                !previewEnabled
-                  ? 'bg-amber-500/25 border-amber-400/50 text-amber-300'
-                  : 'bg-black/65 border-white/10 text-slate-300 hover:text-white'
-              }`}
-            >
-              {previewEnabled ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
-            </button>
-            {previewEnabled && (
+            {liveIso > 0 && (
               <>
-                <button
-                  onClick={() => setShowGrid((g) => !g)}
-                  title={t.grid}
-                  className={`h-8 px-2.5 rounded-lg text-xs flex items-center gap-1.5 backdrop-blur-md border transition ${
-                    showGrid
-                      ? 'bg-sky-500/25 border-sky-400/50 text-sky-300'
-                      : 'bg-black/65 border-white/10 text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Grid3x3 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  onClick={toggleFullscreen}
-                  title={t.fullscreen}
-                  className="h-8 px-2.5 rounded-lg bg-black/65 hover:bg-black/80 border border-white/10 text-slate-300 hover:text-white text-xs flex items-center"
-                >
-                  {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-                </button>
+                <span className="text-slate-500">·</span>
+                <span>ISO {liveIso}</span>
+              </>
+            )}
+            {liveExpNs > 0 && (
+              <>
+                <span className="text-slate-500">·</span>
+                <span>{formatShutterNs(liveExpNs)}</span>
+              </>
+            )}
+            <span className="text-slate-500">·</span>
+            <span className="text-amber-200/90">
+              {settings.awbMode === 'manual' ? `${settings.kelvin}K` : `WB:${settings.awbMode.toUpperCase()}`}
+              {settings.awbLock ? ' (L)' : ''}
+            </span>
+            <span className="text-slate-500">·</span>
+            <span className="text-emerald-300">{formatAfShort(telemetry?.afState, settings)}</span>
+            {telemetry && telemetry.droppedFrames > 0 && (
+              <>
+                <span className="text-slate-500">·</span>
+                <span className="text-amber-400 font-semibold">DROP:{telemetry.droppedFrames}</span>
               </>
             )}
           </div>

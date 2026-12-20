@@ -76,6 +76,11 @@ class NsdAdvertiser(context: Context) {
                     activeListener = null
                     state = State.IDLE
                     Log.w(TAG, "NSD registration failed: $errorCode")
+                    val next = pendingStart
+                    pendingStart = null
+                    if (next != null) {
+                        registerLocked(next)
+                    }
                 }
             }
 

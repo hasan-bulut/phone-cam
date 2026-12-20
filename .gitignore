@@ -5,6 +5,7 @@ dist-electron/
 release/
 build/
 .gradle/
+.kotlin/
 native/vcam-bridge/bin/
 native/phonecam-dshow/bin/
 

@@ -65,8 +65,5 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
-    // QR Code generation (pure Java, tiny, works everywhere)
-    implementation("com.google.zxing:core:3.5.3")
-
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

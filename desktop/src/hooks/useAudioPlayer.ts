@@ -3,11 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 export interface AudioOutputDevice {
   deviceId: string;
   label: string;
-  isVirtualCable?: boolean;
 }
-
-const VIRTUAL_CABLE_PATTERN =
-  /cable input|vb-audio|voicemeeter.*input|virtual audio cable|line 1 \(virtual/i;
 
 export function useAudioPlayer() {
   const ctxRef = useRef<AudioContext | null>(null);
@@ -29,14 +25,10 @@ export function useAudioPlayer() {
       const all = await navigator.mediaDevices.enumerateDevices();
       const outs: AudioOutputDevice[] = all
         .filter((d) => d.kind === 'audiooutput')
-        .map((d, idx) => {
-          const label = d.label || (d.deviceId === 'default' ? 'System Default' : `Audio Output ${idx + 1}`);
-          return {
-            deviceId: d.deviceId,
-            label,
-            isVirtualCable: VIRTUAL_CABLE_PATTERN.test(label),
-          };
-        });
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label || (d.deviceId === 'default' ? 'Varsayılan Hoparlör' : `Hoparlör ${idx + 1}`),
+        }));
       setOutputDevices(outs);
     } catch {
       // ignore
@@ -69,7 +61,8 @@ export function useAudioPlayer() {
 
   const selectOutputDevice = useCallback(async (deviceId: string) => {
     setSelectedDeviceId(deviceId);
-    const ctx = ensureContext() as AudioContext & { setSinkId?: (id: string) => Promise<void> };
+    if (!ctxRef.current) return;
+    const ctx = ctxRef.current as AudioContext & { setSinkId?: (id: string) => Promise<void> };
     if (typeof ctx.setSinkId === 'function') {
       try {
         await ctx.setSinkId(deviceId === 'default' ? '' : deviceId);
@@ -77,7 +70,7 @@ export function useAudioPlayer() {
         console.warn('setSinkId failed:', err);
       }
     }
-  }, [ensureContext]);
+  }, []);
 
   const toggleMonitor = useCallback((next: boolean) => {
     enabledRef.current = next;
@@ -108,16 +101,15 @@ export function useAudioPlayer() {
 
     const view = new DataView(pkt.data.buffer, pkt.data.byteOffset, pkt.data.byteLength);
 
-    // Throttle VU meter state updates to ~15fps to avoid 50fps React re-render storms
     const nowMs = performance.now();
     if (nowMs - lastVuEmitRef.current >= 65) {
       lastVuEmitRef.current = nowMs;
       let sumSq = 0;
-      for (let i = 0; i < totalSamples; i += 4) {
-        const sample = view.getInt16(i * 2, true) / 32768;
+      for (let i = 0; i < totalSamples; i++) {
+        const sample = (view.getInt16(i * 2, true) / 32768) * gainRef.current;
         sumSq += sample * sample;
       }
-      const rms = Math.sqrt(sumSq / Math.max(1, totalSamples / 4));
+      const rms = Math.sqrt(sumSq / Math.max(1, totalSamples));
       const nextVu = Math.min(100, Math.round(rms * 240));
       if (nextVu !== lastVuValueRef.current) {
         lastVuValueRef.current = nextVu;
@@ -158,20 +150,6 @@ export function useAudioPlayer() {
     };
   }, []);
 
-  const detectedVirtualCable =
-    outputDevices.find((d) => d.isVirtualCable) || null;
-
-  const activateVirtualCable = useCallback(async () => {
-    const cable = outputDevices.find((d) => d.isVirtualCable);
-    if (!cable) return false;
-    await selectOutputDevice(cable.deviceId);
-    enabledRef.current = true;
-    setMonitorEnabled(true);
-    const ctx = ensureContext();
-    nextPlayTimeRef.current = ctx.currentTime + 0.03;
-    return true;
-  }, [outputDevices, selectOutputDevice, ensureContext]);
-
   const resetVu = useCallback(() => {
     lastVuValueRef.current = 0;
     setVuLevel(0);
@@ -185,11 +163,8 @@ export function useAudioPlayer() {
     vuLevel,
     resetVu,
     outputDevices,
-    detectedVirtualCable,
-    activateVirtualCable,
     selectedDeviceId,
     selectOutputDevice,
-    refreshOutputDevices,
     feedAudioPacket,
   };
 }

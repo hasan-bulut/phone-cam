@@ -11,6 +11,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.hardware.camera2.CameraManager
 import android.os.BatteryManager
 import android.os.Binder
 import android.os.Build
@@ -24,6 +25,7 @@ import com.phonecam.MainActivity
 import com.phonecam.camera.Camera2Controller
 import com.phonecam.camera.CapabilityScanner
 import com.phonecam.encoder.AudioStreamer
+import com.phonecam.encoder.GlVideoSurfaceBridge
 import com.phonecam.encoder.VideoEncoder
 import com.phonecam.network.NsdAdvertiser
 import com.phonecam.network.PacketWriter
@@ -41,6 +43,9 @@ import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.random.Random
 
 data class ServiceUiState(
@@ -59,7 +64,6 @@ data class ServiceUiState(
     val bitrateMbps: Float = 0f,
     val batteryPercent: Int = 100,
     val batteryTempC: Float = 30f,
-    val connectingQrTarget: String? = null,
     val lastError: String? = null
 )
 
@@ -86,25 +90,61 @@ class PhoneCamService : Service(), StreamServerListener {
     private lateinit var capabilityScanner: CapabilityScanner
     private lateinit var cameraController: Camera2Controller
     private lateinit var nsdAdvertiser: NsdAdvertiser
+    private lateinit var sysCameraManager: CameraManager
     private var streamServer: StreamServer? = null
 
     private var videoEncoder: VideoEncoder? = null
+    private var glSurfaceBridge: GlVideoSurfaceBridge? = null
     private var audioStreamer: AudioStreamer? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var telemetryJob: Job? = null
+    private var standaloneTorchCameraId: String? = null
 
     @Volatile
     private var authenticated = false
 
+    private val sessionGen = AtomicLong(0L)
+    private val controlExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PhoneCam-ControlExec").apply { isDaemon = true }
+    }
+
+    @Volatile
+    private var activeFgsType = 0
+
     private val streamLock = Any()
+    private val serverInitLock = Any()
+    private val scanLock = Any()
 
     override fun onCreate() {
         super.onCreate()
+        sysCameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         capabilityScanner = CapabilityScanner(this)
         nsdAdvertiser = NsdAdvertiser(this)
         cameraController = Camera2Controller(this) { code, msg ->
             sendError(code, msg)
             _uiState.update { it.copy(lastError = msg) }
+            if (code == "CAMERA_DISCONNECTED" || code == "CAMERA_OPEN_ERROR") {
+                val gen = sessionGen.get()
+                controlExecutor.execute {
+                    if (sessionGen.get() != gen) return@execute
+                    synchronized(streamLock) {
+                        if (videoEncoder != null) {
+                            stopVideoLocked()
+                            val nowStreaming = audioStreamer != null
+                            if (!nowStreaming) releaseWakeLock()
+                            _uiState.update {
+                                it.copy(
+                                    streaming = nowStreaming,
+                                    actualFps = 0f,
+                                    bitrateMbps = 0f
+                                )
+                            }
+                            updateStreamNotification(_uiState.value.settings, nowStreaming)
+                            sendStateSync()
+                        }
+                    }
+                }
+            }
         }
         createNotificationChannel()
     }
@@ -119,61 +159,96 @@ class PhoneCamService : Service(), StreamServerListener {
                 return START_NOT_STICKY
             }
             else -> {
-                startForegroundCompat("PhoneCam hazır — bağlantı bekleniyor")
+                if (!startForegroundCompat("PhoneCam hazır — bağlantı bekleniyor")) {
+                    Log.w(TAG, "Cannot start foreground service without camera/mic permissions on Android 14+")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 ensureServerStarted()
             }
         }
         return START_STICKY
     }
 
-    private fun startForegroundCompat(text: String) {
+    private fun computeGrantedFgsType(): Int {
+        var fgsType = 0
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+        }
+        return fgsType
+    }
+
+    private fun startForegroundCompat(text: String): Boolean {
         val notification = buildNotification(text)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            var fgsType = 0
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
-            }
-            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                fgsType = fgsType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            }
-            if (fgsType != 0) {
-                ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val fgsType = computeGrantedFgsType()
+                if (fgsType != 0) {
+                    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+                    activeFgsType = fgsType
+                    true
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    false
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                    true
+                }
             } else {
                 startForeground(NOTIFICATION_ID, notification)
+                true
             }
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        } catch (e: Exception) {
+            Log.e(TAG, "startForegroundCompat failed: ${e.message}", e)
+            false
+        }
+    }
+
+    private fun refreshForegroundTypeIfNeeded(statusText: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val grantedType = computeGrantedFgsType()
+            if (grantedType != 0 && (grantedType and activeFgsType.inv()) != 0) {
+                startForegroundCompat(statusText)
+            }
         }
     }
 
     fun ensureServerStarted() {
-        if (_uiState.value.serverRunning) return
+        synchronized(serverInitLock) {
+            if (_uiState.value.serverRunning) return
 
-        val caps = capabilityScanner.scan()
-        val defaults = CameraSettings.defaultFor(caps)
-        val ip = detectLocalIpv4()
+            streamServer?.stop()
+            streamServer = null
 
-        _uiState.update {
-            it.copy(
-                capabilities = caps,
-                settings = defaults,
-                wifiIp = ip,
-                serverRunning = true,
-                lastError = null
-            )
+            val ip = detectLocalIpv4()
+            _uiState.update {
+                it.copy(
+                    wifiIp = ip,
+                    serverRunning = true,
+                    lastError = null
+                )
+            }
+
+            val server = StreamServer(StreamServer.DEFAULT_PORT, this)
+            streamServer = server
+            server.start()
+
+            // Run heavy Camera2 + MediaCodec hardware probing off the main thread to prevent ANR on launch
+            scope.launch(Dispatchers.IO) {
+                val caps = getOrScanCapabilities()
+                if (_uiState.value.serverRunning) {
+                    nsdAdvertiser.start(
+                        port = StreamServer.DEFAULT_PORT,
+                        displayName = caps.device.displayName,
+                        pinRequired = _uiState.value.pinEnabled
+                    )
+                }
+            }
+
+            startTelemetryLoop()
         }
-
-        val server = StreamServer(StreamServer.DEFAULT_PORT, this)
-        streamServer = server
-        server.start()
-
-        nsdAdvertiser.start(
-            port = StreamServer.DEFAULT_PORT,
-            displayName = caps.device.displayName,
-            pinRequired = _uiState.value.pinEnabled
-        )
-
-        startTelemetryLoop()
     }
 
     fun refreshNetworkInfo() {
@@ -203,29 +278,8 @@ class PhoneCamService : Service(), StreamServerListener {
     }
 
     fun setScreenDim(dim: Boolean) {
-        val updated = _uiState.value.settings.copy(screenDim = dim)
-        _uiState.update { it.copy(screenDim = dim, settings = updated) }
+        _uiState.update { it.copy(screenDim = dim, settings = it.settings.copy(screenDim = dim)) }
         sendStateSync()
-    }
-
-    fun prepareForQrScan() {
-        streamServer?.disconnectClient()
-        stopStreamingInternal()
-    }
-
-    fun connectViaPcQr(hosts: List<String>, port: Int, token: String) {
-        ensureServerStarted()
-        val displayName = _uiState.value.capabilities?.device?.displayName ?: Build.MODEL
-        val label = hosts.firstOrNull().orEmpty()
-        _uiState.update { it.copy(connectingQrTarget = "$label:$port", lastError = null) }
-        streamServer?.connectToPc(hosts, port, token, displayName) { errMsg ->
-            _uiState.update {
-                it.copy(
-                    connectingQrTarget = null,
-                    lastError = "$errMsg — PC ve telefonun aynı Wi-Fi ağında olduğundan, PC'de doğru ağ IP'sinin seçili olduğundan ve Windows Güvenlik Duvarı izninin verildiğinden emin olun."
-                )
-            }
-        }
     }
 
     fun disconnectClient() {
@@ -233,30 +287,37 @@ class PhoneCamService : Service(), StreamServerListener {
     }
 
     override fun onServerError(message: String) {
+        nsdAdvertiser.stop()
         _uiState.update { it.copy(serverRunning = false, lastError = message) }
     }
 
-    override fun onClientConnected(remoteAddress: String, trustedViaQr: Boolean) {
-        authenticated = trustedViaQr || !_uiState.value.pinEnabled
+    override fun onClientConnected(remoteAddress: String) {
+        sessionGen.incrementAndGet()
+        authenticated = false
+        // Always stop any leftover stream from a superseded TCP session before greeting the new client
+        stopStreamingInternal()
+        authenticated = !_uiState.value.pinEnabled
         _uiState.update {
             it.copy(
                 clientConnected = true,
                 clientAddress = remoteAddress,
-                connectingQrTarget = null,
+                streaming = false,
+                actualFps = 0f,
+                bitrateMbps = 0f,
                 lastError = null
             )
         }
-        updateNotification("PC bağlandı ($remoteAddress)")
+        updateNotification("Bilgisayara bağlı ($remoteAddress)")
     }
 
     override fun onClientDisconnected() {
+        sessionGen.incrementAndGet()
         authenticated = false
         stopStreamingInternal()
         _uiState.update {
             it.copy(
                 clientConnected = false,
                 clientAddress = "",
-                connectingQrTarget = null,
                 streaming = false,
                 actualFps = 0f,
                 bitrateMbps = 0f
@@ -267,22 +328,29 @@ class PhoneCamService : Service(), StreamServerListener {
 
     override fun onControlMessage(json: JSONObject, writer: PacketWriter) {
         val op = json.optString("op", "")
+        val gen = sessionGen.get()
         when (op) {
             "HELLO" -> handleHello(json, writer)
             "START_STREAM" -> {
                 if (!authenticated) return
                 val settingsObj = json.optJSONObject("settings")
-                val nextSettings = if (settingsObj != null) {
-                    _uiState.value.settings.merge(settingsObj)
-                } else {
-                    _uiState.value.settings
+                controlExecutor.execute {
+                    if (sessionGen.get() != gen || !authenticated) return@execute
+                    val nextSettings = if (settingsObj != null) {
+                        _uiState.value.settings.merge(settingsObj)
+                    } else {
+                        _uiState.value.settings
+                    }
+                    startStreamingInternal(nextSettings)
                 }
-                startStreamingInternal(nextSettings)
             }
             "SET_PARAMS" -> {
                 if (!authenticated) return
                 val paramsObj = json.optJSONObject("params") ?: return
-                applySettingsUpdate(paramsObj)
+                controlExecutor.execute {
+                    if (sessionGen.get() != gen || !authenticated) return@execute
+                    applySettingsUpdate(paramsObj)
+                }
             }
             "TAP_FOCUS" -> {
                 if (!authenticated) return
@@ -292,13 +360,33 @@ class PhoneCamService : Service(), StreamServerListener {
             }
             "REQUEST_KEYFRAME" -> {
                 if (!authenticated) return
-                videoEncoder?.requestKeyframe()
+                controlExecutor.execute {
+                    if (sessionGen.get() != gen || !authenticated) return@execute
+                    videoEncoder?.requestKeyframe()
+                }
             }
             "STOP_STREAM" -> {
                 if (!authenticated) return
-                stopStreamingInternal()
-                sendStateSync()
+                controlExecutor.execute {
+                    if (sessionGen.get() != gen) return@execute
+                    stopStreamingInternal()
+                    sendStateSync()
+                }
             }
+        }
+    }
+
+    private fun getOrScanCapabilities(): DeviceCapabilities {
+        _uiState.value.capabilities?.let { return it }
+        synchronized(scanLock) {
+            _uiState.value.capabilities?.let { return it }
+            val scanned = capabilityScanner.scan()
+            val defaults = CameraSettings.defaultFor(scanned)
+            _uiState.update {
+                if (it.capabilities == null) it.copy(capabilities = scanned, settings = defaults)
+                else it
+            }
+            return _uiState.value.capabilities ?: scanned
         }
     }
 
@@ -316,10 +404,8 @@ class PhoneCamService : Service(), StreamServerListener {
             }
         }
         authenticated = true
-        val caps = state.capabilities ?: capabilityScanner.scan().also { scanned ->
-            _uiState.update { it.copy(capabilities = scanned) }
-        }
-        writer.writeControl(caps.toCapabilitiesMessage(state.settings))
+        val caps = getOrScanCapabilities()
+        writer.writeControl(caps.toCapabilitiesMessage(_uiState.value.settings))
     }
 
     private fun applySettingsUpdate(paramsObj: JSONObject) {
@@ -330,16 +416,18 @@ class PhoneCamService : Service(), StreamServerListener {
 
             val wasActive = _uiState.value.streaming || videoEncoder != null || audioStreamer != null
             if (!wasActive) {
+                applyStandaloneTorch(next)
                 sendStateSync()
                 return
             }
 
-            // Independent Video toggle (camera on/off without interrupting microphone!)
             if (prev.videoEnabled != next.videoEnabled) {
                 if (next.videoEnabled) {
+                    clearStandaloneTorch()
                     startVideoLocked(next)
                 } else {
                     stopVideoLocked()
+                    applyStandaloneTorch(next)
                 }
             } else if (next.videoEnabled && prev.requiresVideoReconfigure(next)) {
                 stopVideoLocked()
@@ -349,9 +437,11 @@ class PhoneCamService : Service(), StreamServerListener {
                     videoEncoder?.updateBitrate(next.bitrateMbps)
                 }
                 cameraController.applyLiveSettings(next)
+            } else {
+                // Camera video is off: support standalone torch + API 33+ torch strength levels via CameraManager!
+                applyStandaloneTorch(next)
             }
 
-            // Independent Audio toggle / source change (without interrupting camera!)
             if (prev.requiresAudioReconfigure(next)) {
                 restartAudioLocked(next)
             }
@@ -373,13 +463,49 @@ class PhoneCamService : Service(), StreamServerListener {
         }
     }
 
+    private fun applyStandaloneTorch(settings: CameraSettings) {
+        val caps = _uiState.value.capabilities ?: return
+        val cam = caps.cameras.firstOrNull { it.id == settings.cameraId }
+        if (cam == null || !cam.flash.supported || !settings.torchEnabled) {
+            clearStandaloneTorch()
+            return
+        }
+        val targetTorchCamId = cam.parentLogicalId ?: cam.id.substringBefore(":phys:")
+        if (standaloneTorchCameraId != null && standaloneTorchCameraId != targetTorchCamId) {
+            clearStandaloneTorch()
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && cam.flash.strengthControlSupported) {
+                val level = settings.torchStrength.coerceIn(1, cam.flash.maxStrength)
+                sysCameraManager.turnOnTorchWithStrengthLevel(targetTorchCamId, level)
+            } else {
+                sysCameraManager.setTorchMode(targetTorchCamId, true)
+            }
+            standaloneTorchCameraId = targetTorchCamId
+        } catch (e: Exception) {
+            Log.w(TAG, "Standalone torch control failed ($targetTorchCamId): ${e.message}")
+        }
+    }
+
+    private fun clearStandaloneTorch() {
+        val prevId = standaloneTorchCameraId ?: return
+        standaloneTorchCameraId = null
+        try {
+            sysCameraManager.setTorchMode(prevId, false)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startStreamingInternal(requested: CameraSettings) {
         synchronized(streamLock) {
             stopStreamingInternal()
 
             val settings = sanitizeSettings(requested)
+            refreshForegroundTypeIfNeeded("PhoneCam Aktif")
             if (settings.videoEnabled) {
                 startVideoLocked(settings)
+            } else {
+                applyStandaloneTorch(settings)
             }
             restartAudioLocked(settings)
 
@@ -409,7 +535,7 @@ class PhoneCamService : Service(), StreamServerListener {
         val camCap = caps.cameras.firstOrNull { it.id == settings.cameraId }
             ?: caps.cameras.firstOrNull()
             ?: run {
-                sendError("NO_CAMERA", "No accessible camera found on device.")
+                sendError("NO_CAMERA", "Telefonda kullanılabilir kamera bulunamadı.")
                 return
             }
 
@@ -420,9 +546,10 @@ class PhoneCamService : Service(), StreamServerListener {
                 fps = settings.fps,
                 codecKey = settings.codec,
                 bitrateMbps = settings.bitrateMbps,
-                keyframeIntervalSec = settings.keyframeIntervalSec,
                 onPacket = { flags, tsUs, data, len ->
-                    streamServer?.sendVideo(flags, tsUs, data, len)
+                    if (authenticated) {
+                        streamServer?.sendVideo(flags, tsUs, data, len)
+                    }
                 },
                 onError = { msg ->
                     sendError("ENCODER_ERROR", msg)
@@ -431,30 +558,61 @@ class PhoneCamService : Service(), StreamServerListener {
             val encSurface = enc.start()
             videoEncoder = enc
 
-            val opened = cameraController.openAndStart(settings, camCap, listOf(encSurface))
+            val useDirectSurface = cameraController.prefersDirectEncoderSurface(settings)
+            var camSurface = encSurface
+            var zoomCb: ((Float) -> Unit)? = null
+            var directFallback: (() -> List<android.view.Surface>)? = null
+
+            if (!useDirectSurface) {
+                try {
+                    val bridge = GlVideoSurfaceBridge(settings.width, settings.height, settings.fps, encSurface)
+                    camSurface = bridge.start()
+                    glSurfaceBridge = bridge
+                    zoomCb = { z -> bridge.setZoom(z) }
+                    directFallback = {
+                        glSurfaceBridge?.release()
+                        glSurfaceBridge = null
+                        listOf(encSurface)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "GL surface bridge unavailable (${e.message}), falling back to direct encoder surface")
+                    glSurfaceBridge?.release()
+                    glSurfaceBridge = null
+                    camSurface = encSurface
+                }
+            }
+
+            val opened = cameraController.openAndStart(
+                settings = settings,
+                capability = camCap,
+                surfaces = listOf(camSurface),
+                onGpuZoom = zoomCb,
+                acquireDirectFallbackSurfaces = directFallback
+            )
             if (!opened) {
-                enc.stop()
-                videoEncoder = null
+                stopVideoLocked()
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start video: ${e.message}", e)
-            sendError("STREAM_START_FAILED", e.message ?: "Failed to start video stream")
+            sendError("STREAM_START_FAILED", e.message ?: "Video yayını başlatılamadı")
             stopVideoLocked()
         }
     }
 
     private fun stopVideoLocked() {
         cameraController.closeCamera()
+        glSurfaceBridge?.release()
+        glSurfaceBridge = null
         videoEncoder?.stop()
         videoEncoder = null
     }
 
     private fun updateStreamNotification(settings: CameraSettings, nowStreaming: Boolean) {
         val text = when {
-            videoEncoder != null -> "Canlı Yayın: ${settings.width}×${settings.height} @ ${settings.fps}fps"
-            audioStreamer != null -> "Yalnızca Mikrofon Aktif (48 kHz)"
+            videoEncoder != null -> "Yayında: ${settings.width}×${settings.height} · ${settings.fps} FPS"
+            audioStreamer != null -> "Yalnızca Mikrofon Yayında"
             nowStreaming -> "PhoneCam Aktif"
-            _uiState.value.clientConnected -> "PC bağlı — yayın duraklatıldı"
+            _uiState.value.clientConnected -> "Bilgisayara bağlı"
             else -> "PhoneCam hazır — bağlantı bekleniyor"
         }
         updateNotification(text)
@@ -471,25 +629,31 @@ class PhoneCamService : Service(), StreamServerListener {
             ) == PackageManager.PERMISSION_GRANTED
             if (!hasAudioPerm) {
                 Log.w(TAG, "RECORD_AUDIO permission not granted; skipping audio stream")
+                sendError("AUDIO_PERMISSION_DENIED", "Mikrofon izni verilmemiş. Telefon ayarlarından izin verin.")
                 return
             }
+            refreshForegroundTypeIfNeeded("PhoneCam Mikrofon Aktif")
             val streamer = AudioStreamer(
                 sourceKey = settings.audioSource,
                 channels = settings.audioChannels,
                 onAudioPacket = { flags, tsUs, data, len ->
-                    streamServer?.sendAudio(flags, tsUs, data, len)
+                    if (authenticated) {
+                        streamServer?.sendAudio(flags, tsUs, data, len)
+                    }
                 }
             )
             if (streamer.start()) {
                 audioStreamer = streamer
             } else {
-                Log.w(TAG, "AudioStreamer could not start (check RECORD_AUDIO permission)")
+                Log.w(TAG, "AudioStreamer could not start")
+                sendError("AUDIO_START_FAILED", "Telefon mikrofonu başlatılamadı (başka bir uygulama kullanıyor olabilir).")
             }
         }
     }
 
     private fun stopStreamingInternal() {
         synchronized(streamLock) {
+            clearStandaloneTorch()
             audioStreamer?.stop()
             audioStreamer = null
 
@@ -502,6 +666,7 @@ class PhoneCamService : Service(), StreamServerListener {
 
     /**
      * Clamp incoming settings against the connected camera's true hardware capabilities.
+     * Preserves requested FPS (e.g. 4K 60fps) by automatically promoting codec (e.g. h264 -> hevc) when needed!
      */
     private fun sanitizeSettings(raw: CameraSettings): CameraSettings {
         val caps = _uiState.value.capabilities ?: return raw
@@ -513,16 +678,22 @@ class PhoneCamService : Service(), StreamServerListener {
             ?: cam.videoProfiles.firstOrNull()
         val width = profile?.width ?: raw.width
         val height = profile?.height ?: raw.height
-        val codec = if (profile != null && profile.codecs.contains(raw.codec)) {
-            raw.codec
-        } else {
-            profile?.codecs?.firstOrNull() ?: "h264"
-        }
-        val validFpsForCodec = profile?.fpsForCodec(codec) ?: listOf(30)
-        val fps = if (validFpsForCodec.contains(raw.fps)) {
+
+        // 1) Resolve FPS against ALL codecs supported by this resolution first so 4K60 is never downgraded to 4K30!
+        val allProfileFps = profile?.fpsList?.takeIf { it.isNotEmpty() } ?: listOf(30)
+        val fps = if (allProfileFps.contains(raw.fps)) {
             raw.fps
         } else {
-            validFpsForCodec.minByOrNull { kotlin.math.abs(it - raw.fps) } ?: 30
+            allProfileFps.minByOrNull { abs(it - raw.fps) } ?: 30
+        }
+
+        // 2) Keep requested codec if it supports `fps`; otherwise auto-promote to a codec (e.g. HEVC) that supports `fps`!
+        val codec = when {
+            profile == null -> raw.codec
+            profile.codecs.contains(raw.codec) && profile.fpsForCodec(raw.codec).contains(fps) -> raw.codec
+            else -> profile.codecs.firstOrNull { profile.fpsForCodec(it).contains(fps) }
+                ?: profile.codecs.firstOrNull()
+                ?: "h264"
         }
 
         val focusMode = if (raw.focusMode == "manual" && cam.focus.manualSupported) "manual" else "auto"
@@ -532,12 +703,13 @@ class PhoneCamService : Service(), StreamServerListener {
             cam.whiteBalance.modes.contains(raw.awbMode) -> raw.awbMode
             else -> cam.whiteBalance.modes.firstOrNull() ?: "auto"
         }
-        val antiBanding = if (cam.antiBandingModes.contains(raw.antiBanding)) raw.antiBanding
-            else cam.antiBandingModes.firstOrNull() ?: "auto"
-        val noiseReduction = if (cam.noiseReductionModes.contains(raw.noiseReduction)) raw.noiseReduction
-            else cam.noiseReductionModes.firstOrNull() ?: "fast"
-        val edgeMode = if (cam.edgeModes.contains(raw.edgeMode)) raw.edgeMode
-            else cam.edgeModes.firstOrNull() ?: "fast"
+        val aperture = if (cam.apertures.isNotEmpty()) {
+            if (raw.aperture > 0f) {
+                cam.apertures.minByOrNull { abs(it - raw.aperture) } ?: cam.apertures.first()
+            } else {
+                cam.apertures.first()
+            }
+        } else 0f
 
         return raw.copy(
             cameraId = cam.id,
@@ -545,6 +717,7 @@ class PhoneCamService : Service(), StreamServerListener {
             height = height,
             fps = fps,
             codec = codec,
+            bitrateMbps = raw.bitrateMbps.coerceIn(1f, 160f),
             zoom = raw.zoom.coerceIn(cam.zoom.min, cam.zoom.max),
             focusMode = focusMode,
             afLock = raw.afLock && cam.focus.autoSupported,
@@ -559,14 +732,12 @@ class PhoneCamService : Service(), StreamServerListener {
                 cam.exposure.exposureTimeNsMax
             ),
             awbMode = awbMode,
-            oisEnabled = raw.oisEnabled && cam.stabilization.oisSupported,
-            eisEnabled = raw.eisEnabled && cam.stabilization.eisSupported,
+            awbLock = raw.awbLock && cam.whiteBalance.awbLockSupported && awbMode != "manual",
+            aperture = aperture,
+            stabilizationEnabled = raw.stabilizationEnabled && cam.stabilization.anySupported,
             manualFocusDistance = raw.manualFocusDistance.coerceIn(0f, cam.focus.minFocusDistance.coerceAtLeast(0f)),
             torchEnabled = raw.torchEnabled && cam.flash.supported,
-            torchStrength = raw.torchStrength.coerceIn(1, cam.flash.maxStrength.coerceAtLeast(1)),
-            antiBanding = antiBanding,
-            noiseReduction = noiseReduction,
-            edgeMode = edgeMode
+            torchStrength = raw.torchStrength.coerceIn(1, cam.flash.maxStrength.coerceAtLeast(1))
         )
     }
 
@@ -664,7 +835,7 @@ class PhoneCamService : Service(), StreamServerListener {
         if (wakeLock?.isHeld == true) return
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneCam::StreamingLock").apply {
-            acquire(6 * 60 * 60 * 1000L) // max 6h safety timeout
+            acquire(6 * 60 * 60 * 1000L)
         }
     }
 
@@ -683,7 +854,7 @@ class PhoneCamService : Service(), StreamServerListener {
                 "PhoneCam Yayın Servisi",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Telefon kamerasının bilgisayara aktarılması için aktif arka plan servisi"
+                description = "Telefon kamerasının ve mikrofonunun bilgisayara aktarımı"
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
@@ -709,7 +880,7 @@ class PhoneCamService : Service(), StreamServerListener {
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setOngoing(true)
             .setContentIntent(pendingOpen)
-            .addAction(android.R.drawable.ic_media_pause, "Durdur", pendingStop)
+            .addAction(android.R.drawable.ic_media_pause, "Kapat", pendingStop)
             .build()
     }
 
@@ -729,6 +900,7 @@ class PhoneCamService : Service(), StreamServerListener {
 
     override fun onDestroy() {
         stopEverything()
+        controlExecutor.shutdownNow()
         cameraController.release()
         scope.cancel()
         super.onDestroy()

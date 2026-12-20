@@ -18,7 +18,7 @@ export const AUDIO_FLAG_STEREO = 0x01;
 const HEADER_SIZE = 14;
 const MAX_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const PING_INTERVAL_MS = 1000;
-const RX_WATCHDOG_TIMEOUT_MS = 4000;
+const RX_WATCHDOG_TIMEOUT_MS = 8000;
 
 export interface VideoPacketEvent {
   flags: number;
@@ -52,12 +52,20 @@ export class PhoneClient extends EventEmitter {
 
       sock.setTimeout(6000);
       sock.on('timeout', () => {
+        if (this.socket !== sock) return;
         if (!this.connected) {
           sock.destroy(new Error('Connection timed out'));
         }
       });
 
       sock.connect(port, host, () => {
+        if (this.socket !== sock) {
+          if (!settled) {
+            settled = true;
+            reject(new Error('Connection superseded'));
+          }
+          return;
+        }
         sock.setTimeout(0);
         this.attachConnectedSocket(sock, pin);
         settled = true;
@@ -67,31 +75,15 @@ export class PhoneClient extends EventEmitter {
       sock.on('error', (err: Error) => {
         if (!settled) {
           settled = true;
-          this.cleanupSocket();
+          if (this.socket === sock) {
+            this.cleanupSocket();
+          }
           reject(err);
-        } else {
+        } else if (this.socket === sock) {
           this.emit('error', err.message);
         }
       });
     });
-  }
-
-  /**
-   * Adopts an already-connected socket accepted by QrPairingServer (reverse Wi-Fi QR pairing).
-   */
-  adoptSocket(sock: net.Socket, leftover?: Buffer) {
-    this.disconnect();
-    this.socket = sock;
-    this.rxBuffer = Buffer.alloc(0);
-
-    sock.on('error', (err: Error) => {
-      this.emit('error', err.message);
-    });
-
-    this.attachConnectedSocket(sock, '');
-    if (leftover && leftover.length > 0) {
-      this.onRawData(leftover);
-    }
   }
 
   private attachConnectedSocket(sock: net.Socket, pin: string) {
@@ -151,7 +143,7 @@ export class PhoneClient extends EventEmitter {
         this.rxBuffer = Buffer.alloc(0);
       } else {
         const sliced = this.rxBuffer.subarray(HEADER_SIZE + payloadLen);
-        this.rxBuffer = sliced.buffer.byteLength > 256 * 1024 && remaining < 8192
+        this.rxBuffer = sliced.buffer.byteLength > 256 * 1024 && remaining < sliced.buffer.byteLength / 2
           ? Buffer.from(sliced)
           : sliced;
       }
@@ -225,15 +217,15 @@ export class PhoneClient extends EventEmitter {
   private writePacket(type: number, flags: number, timestampUs: number, payload: Buffer) {
     if (!this.socket || !this.connected || this.socket.destroyed) return;
     try {
-      const header = Buffer.allocUnsafe(HEADER_SIZE);
-      header.writeUInt8(type, 0);
-      header.writeUInt8(flags, 1);
-      header.writeBigInt64BE(BigInt(Math.max(0, Math.floor(timestampUs))), 2);
-      header.writeUInt32BE(payload.length, 10);
-      this.socket.write(header);
+      const frame = Buffer.allocUnsafe(HEADER_SIZE + payload.length);
+      frame.writeUInt8(type, 0);
+      frame.writeUInt8(flags, 1);
+      frame.writeBigInt64BE(BigInt(Math.max(0, Math.floor(timestampUs))), 2);
+      frame.writeUInt32BE(payload.length, 10);
       if (payload.length > 0) {
-        this.socket.write(payload);
+        payload.copy(frame, HEADER_SIZE);
       }
+      this.socket.write(frame);
     } catch {
       this.forceDisconnect();
     }

@@ -16,8 +16,7 @@ PhoneCam uses a single unified TCP connection for both **USB (`adb forward tcp:9
     - `model`: `Build.MODEL`
     - `ver`: `1`
     - `pin`: `1` if PIN required, `0` otherwise
-  - PC displays a scannable QR code (`phonecam-pc://<pc-ip>:9877?token=<session-token>`) backed by a Reverse QR Pairing TCP listener; scanning it from the Android app connects immediately on that same socket without requiring a manual PIN.
-  - Android also displays its LAN IPv4 address and port for manual IP fallback.
+  - Android displays its LAN IPv4 address for manual IP fallback when multicast discovery is blocked on the router.
 
 ---
 
@@ -102,9 +101,13 @@ Sent immediately after successful `HELLO`. Describes every accessible camera and
       "hardwareLevel": "FULL",
       "sensorOrientation": 90,
       "focalLengths": [6.3],
+      "equivFocalMm": 23,
+      "apertures": [1.7],
+      "sensorMp": 200.0,
       "videoProfiles": [
+        { "width": 7680, "height": 4320, "fpsList": [24, 30], "codecs": ["hevc"] },
         { "width": 3840, "height": 2160, "fpsList": [24, 30, 60], "codecs": ["h264", "hevc"] },
-        { "width": 1920, "height": 1080, "fpsList": [24, 30, 60], "codecs": ["h264", "hevc"] },
+        { "width": 1920, "height": 1080, "fpsList": [24, 30, 60, 120], "codecs": ["h264", "hevc"] },
         { "width": 1280, "height": 720, "fpsList": [24, 30, 60], "codecs": ["h264", "hevc"] }
       ],
       "zoom": {
@@ -133,10 +136,11 @@ Sent immediately after successful `HELLO`. Describes every accessible camera and
         "exposureTimeNsMax": 500000000
       },
       "whiteBalance": {
-        "modes": ["auto", "incandescent", "fluorescent", "daylight", "cloudy", "twilight", "shade"],
+        "modes": ["auto", "daylight", "cloudy", "incandescent", "fluorescent", "manual"],
         "manualKelvinSupported": true,
         "kelvinMin": 2000,
-        "kelvinMax": 10000
+        "kelvinMax": 10000,
+        "awbLockSupported": true
       },
       "stabilization": {
         "oisSupported": true,
@@ -146,11 +150,9 @@ Sent immediately after successful `HELLO`. Describes every accessible camera and
       "flash": {
         "supported": true,
         "strengthControlSupported": true,
+        "inSessionStrengthSupported": true,
         "maxStrength": 5
-      },
-      "antiBandingModes": ["auto", "50hz", "60hz", "off"],
-      "noiseReductionModes": ["off", "fast", "high_quality"],
-      "edgeModes": ["off", "fast", "high_quality"]
+      }
     }
   ],
   "currentState": { "...": "CameraSettings object" }
@@ -171,7 +173,6 @@ Sent immediately after successful `HELLO`. Describes every accessible camera and
     "fps": 60,
     "codec": "h264",
     "bitrateMbps": 20,
-    "keyframeIntervalSec": 1,
     "audioEnabled": true,
     "audioSource": "camcorder",
     "audioChannels": 1,
@@ -185,17 +186,13 @@ Sent immediately after successful `HELLO`. Describes every accessible camera and
     "iso": 200,
     "exposureTimeNs": 16666666,
     "awbMode": "auto",
+    "awbLock": false,
     "kelvin": 5500,
-    "oisEnabled": true,
-    "eisEnabled": true,
+    "stabilizationEnabled": true,
     "torchEnabled": false,
     "torchStrength": 1,
-    "antiBanding": "auto",
-    "noiseReduction": "fast",
-    "edgeMode": "fast",
     "rotation": 0,
     "mirrorH": false,
-    "mirrorV": false,
     "screenDim": false
   }
 }

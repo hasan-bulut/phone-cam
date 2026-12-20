@@ -5,6 +5,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import com.phonecam.network.AudioFlags
 import java.util.concurrent.atomic.AtomicBoolean
@@ -58,10 +59,22 @@ class AudioStreamer(
                 null
             }
             if (rec != null && rec.state == AudioRecord.STATE_INITIALIZED) {
-                chosenRec = rec
-                activeCh = ch
-                activeChunkBytes = chunkBytes
-                break
+                val started = try {
+                    rec.startRecording()
+                    rec.recordingState == AudioRecord.RECORDSTATE_RECORDING
+                } catch (e: Exception) {
+                    Log.w(TAG, "AudioRecord startRecording failed (src=$src, ch=$ch): ${e.message}")
+                    false
+                }
+                if (started) {
+                    chosenRec = rec
+                    activeCh = ch
+                    activeChunkBytes = chunkBytes
+                    break
+                } else {
+                    try { rec.stop() } catch (_: Exception) {}
+                    try { rec.release() } catch (_: Exception) {}
+                }
             } else {
                 try { rec?.release() } catch (_: Exception) {}
                 Log.w(TAG, "AudioRecord attempt (src=$src, ch=$ch) uninitialized, trying fallback")
@@ -75,16 +88,19 @@ class AudioStreamer(
 
         recorder = rec
         running.set(true)
-        rec.startRecording()
 
         val flags: Byte = if (activeCh == 2) AudioFlags.STEREO else 0
+        val frameAlignBytes = 2 * activeCh
 
         worker = Thread({
             val buf = ByteArray(activeChunkBytes)
             while (running.get()) {
                 val read = rec.read(buf, 0, buf.size)
                 if (read > 0) {
-                    onAudioPacket(flags, System.nanoTime() / 1000L, buf, read)
+                    val aligned = read - (read % frameAlignBytes)
+                    if (aligned > 0) {
+                        onAudioPacket(flags, SystemClock.elapsedRealtimeNanos() / 1000L, buf, aligned)
+                    }
                 } else if (read < 0) {
                     Log.w(TAG, "AudioRecord read error: $read")
                     break
@@ -122,15 +138,15 @@ class AudioStreamer(
     fun stop() {
         running.set(false)
         try {
-            worker?.join(300)
+            recorder?.stop()
+        } catch (_: Exception) {
+        }
+        try {
+            worker?.join(500)
         } catch (_: InterruptedException) {
         }
         worker = null
 
-        try {
-            recorder?.stop()
-        } catch (_: Exception) {
-        }
         try {
             recorder?.release()
         } catch (_: Exception) {

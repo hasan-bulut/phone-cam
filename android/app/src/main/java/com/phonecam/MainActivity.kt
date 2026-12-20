@@ -1,6 +1,8 @@
 package com.phonecam
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -10,9 +12,12 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -28,21 +33,32 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.phonecam.service.PhoneCamService
 import com.phonecam.service.ServiceUiState
-import com.phonecam.ui.QrScannerOverlay
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.Locale
 
+private val BgDeep = Color(0xFF090D16)
+private val SurfaceCard = Color(0xFF111827)
+private val SurfaceSub = Color(0xFF0B111E)
+private val CardBorder = Color(0xFF1F2B40)
+private val AccentBlue = Color(0xFF38BDF8)
+private val AccentGreen = Color(0xFF34D399)
+private val AccentAmber = Color(0xFFFBBF24)
+private val AccentRed = Color(0xFFEF4444)
+private val TextPrimary = Color(0xFFF8FAFC)
+private val TextMuted = Color(0xFF94A3B8)
+
 class MainActivity : ComponentActivity() {
 
-    private var boundService: PhoneCamService? = null
     private var isBound = false
     private val fallbackState = MutableStateFlow(ServiceUiState())
     private val serviceFlow = mutableStateOf<PhoneCamService?>(null)
@@ -62,14 +78,12 @@ class MainActivity : ComponentActivity() {
     private val connection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val svc = (binder as PhoneCamService.LocalBinder).getService()
-            boundService = svc
             serviceFlow.value = svc
             isBound = true
             svc.ensureServerStarted()
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            boundService = null
             serviceFlow.value = null
             isBound = false
         }
@@ -85,9 +99,7 @@ class MainActivity : ComponentActivity() {
             val svc = serviceFlow.value
             val uiState by (svc?.uiState ?: fallbackState).collectAsState()
             val hasPerm by permissionsGranted
-            var scanningQr by remember { mutableStateOf(false) }
 
-            // Dynamically adjust window brightness for AMOLED Screen Dim mode
             LaunchedEffect(uiState.screenDim) {
                 val lp = window.attributes
                 lp.screenBrightness = if (uiState.screenDim) 0.01f else WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -96,57 +108,41 @@ class MainActivity : ComponentActivity() {
 
             MaterialTheme(
                 colorScheme = darkColorScheme(
-                    primary = Color(0xFF38BDF8),
-                    background = Color(0xFF090D16),
-                    surface = Color(0xFF111827),
+                    primary = AccentBlue,
+                    background = BgDeep,
+                    surface = SurfaceCard,
                     surfaceVariant = Color(0xFF182133),
-                    onBackground = Color(0xFFF1F5F9),
-                    onSurface = Color(0xFFF1F5F9)
+                    onBackground = TextPrimary,
+                    onSurface = TextPrimary
                 )
             ) {
-                when {
-                    scanningQr && hasPerm -> {
-                        QrScannerOverlay(
-                            onScanned = { scanned ->
-                                scanningQr = false
-                                svc?.connectViaPcQr(scanned.hosts, scanned.port, scanned.token)
-                            },
-                            onCancel = { scanningQr = false }
-                        )
-                    }
-                    uiState.screenDim -> {
-                        BlackoutOverlay(
-                            uiState = uiState,
-                            onWake = { svc?.setScreenDim(false) }
-                        )
-                    }
-                    else -> {
-                        PhoneCamScreen(
-                            hasPermission = hasPerm,
-                            uiState = uiState,
-                            onRequestPermission = { checkAndRequestPermissions() },
-                            onOpenQrScanner = {
-                                svc?.prepareForQrScan()
-                                scanningQr = true
-                            },
-                            onDisconnectClient = { svc?.disconnectClient() },
-                            onRefreshIp = { svc?.refreshNetworkInfo() },
-                            onTogglePin = { svc?.setPinEnabled(it) },
-                            onRegeneratePin = { svc?.regeneratePin() },
-                            onDimScreen = { svc?.setScreenDim(true) },
-                            onStopService = {
-                                if (isBound) {
-                                    unbindService(connection)
-                                    isBound = false
-                                }
-                                val stop = Intent(this, PhoneCamService::class.java).apply {
-                                    action = PhoneCamService.ACTION_STOP
-                                }
-                                startService(stop)
-                                finish()
+                if (uiState.screenDim) {
+                    BlackoutOverlay(
+                        uiState = uiState,
+                        onWake = { svc?.setScreenDim(false) }
+                    )
+                } else {
+                    PhoneCamScreen(
+                        hasPermission = hasPerm,
+                        uiState = uiState,
+                        onRequestPermission = { checkAndRequestPermissions() },
+                        onDisconnectClient = { svc?.disconnectClient() },
+                        onRefreshIp = { svc?.refreshNetworkInfo() },
+                        onTogglePin = { svc?.setPinEnabled(it) },
+                        onRegeneratePin = { svc?.regeneratePin() },
+                        onDimScreen = { svc?.setScreenDim(true) },
+                        onStopService = {
+                            if (isBound) {
+                                unbindService(connection)
+                                isBound = false
                             }
-                        )
-                    }
+                            val stop = Intent(this, PhoneCamService::class.java).apply {
+                                action = PhoneCamService.ACTION_STOP
+                            }
+                            startService(stop)
+                            finish()
+                        }
+                    )
                 }
             }
         }
@@ -164,14 +160,25 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun checkAndRequestPermissions() {
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (hasCam) {
+            permissionsGranted.value = true
+            startAndBindService()
+        }
         val missing = requiredPermissions().filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-        if (missing.isEmpty()) {
+        if (missing.isNotEmpty()) {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val hasCam = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        if (hasCam && !permissionsGranted.value) {
             permissionsGranted.value = true
             startAndBindService()
-        } else {
-            permissionLauncher.launch(missing.toTypedArray())
         }
     }
 
@@ -184,7 +191,9 @@ class MainActivity : ComponentActivity() {
         } else {
             startService(intent)
         }
-        bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        if (!isBound) {
+            bindService(intent, connection, Context.BIND_AUTO_CREATE)
+        }
     }
 
     override fun onDestroy() {
@@ -196,11 +205,28 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun formatFriendlyResolution(width: Int, height: Int): String {
+    return when {
+        width >= 7680 -> "8K UHD"
+        width >= 5760 -> "6K UHD"
+        width >= 5120 -> "5K UHD"
+        width == 4096 -> "4K DCI"
+        width >= 3840 -> "4K UHD"
+        width >= 2560 -> "2K QHD"
+        width >= 1920 -> "1080p FHD"
+        width >= 1280 -> "720p HD"
+        else -> "${height}p"
+    }
+}
+
 @Composable
 private fun BlackoutOverlay(
     uiState: ServiceUiState,
     onWake: () -> Unit
 ) {
+    BackHandler {
+        onWake()
+    }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -212,20 +238,23 @@ private fun BlackoutOverlay(
             Text(
                 text = when {
                     uiState.streaming && uiState.settings.videoEnabled ->
-                        "● ${uiState.settings.width}×${uiState.settings.height} · ${uiState.actualFps.toInt()} FPS"
+                        "● ${formatFriendlyResolution(uiState.settings.width, uiState.settings.height)} · ${uiState.actualFps.toInt()} FPS"
                     uiState.streaming && uiState.settings.audioEnabled ->
-                        "● Yalnızca Mikrofon Aktif (48 kHz)"
-                    else -> "PhoneCam Aktif"
+                        "● Ses Yayında"
+                    else -> "PhoneCam Hazır"
                 },
                 color = Color(0xFF334155),
                 fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace
+                maxLines = 1,
+                softWrap = false
             )
             Spacer(Modifier.height(8.dp))
             Text(
                 text = "Ekranı açmak için dokunun",
                 color = Color(0xFF1E293B),
-                fontSize = 12.sp
+                fontSize = 12.sp,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }
@@ -236,7 +265,6 @@ private fun PhoneCamScreen(
     hasPermission: Boolean,
     uiState: ServiceUiState,
     onRequestPermission: () -> Unit,
-    onOpenQrScanner: () -> Unit,
     onDisconnectClient: () -> Unit,
     onRefreshIp: () -> Unit,
     onTogglePin: (Boolean) -> Unit,
@@ -244,11 +272,12 @@ private fun PhoneCamScreen(
     onDimScreen: () -> Unit,
     onStopService: () -> Unit
 ) {
+    val context = LocalContext.current
     val scroll = rememberScrollState()
 
     Surface(
         modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.background
+        color = BgDeep
     ) {
         Column(
             modifier = Modifier
@@ -256,291 +285,469 @@ private fun PhoneCamScreen(
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .verticalScroll(scroll)
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                Surface(
+                    color = AccentBlue.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.3f)),
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Default.Videocam,
+                            contentDescription = null,
+                            tint = AccentBlue,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "PhoneCam",
-                        fontSize = 26.sp,
+                        fontSize = 21.sp,
                         fontWeight = FontWeight.Bold,
-                        color = Color.White
+                        color = TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = uiState.capabilities?.device?.displayName ?: "Universal Camera Server",
-                        fontSize = 13.sp,
-                        color = Color(0xFF94A3B8)
+                        text = uiState.capabilities?.device?.displayName ?: "PC Kamera & Ses",
+                        fontSize = 12.sp,
+                        color = TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
                 StatusBadge(uiState)
             }
 
             if (!hasPermission) {
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF1E293B)),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Column(
-                        modifier = Modifier.padding(20.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Text("Kamera ve Mikrofon İzni Gerekli", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                SectionCard {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            "Telefonunuzun tüm kamera özelliklerini (4K60, zoom, manuel odak vb.) PC'ye aktarmak için izin vermelisiniz.",
-                            color = Color(0xFF94A3B8),
-                            fontSize = 13.sp
+                            text = "Kamera ve Mikrofon İzni",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp,
+                            color = TextPrimary
                         )
-                        Button(onClick = onRequestPermission, modifier = Modifier.fillMaxWidth()) {
-                            Text("İzinleri Ver")
+                        Text(
+                            text = "Telefonu bilgisayarda kamera ve ses kaynağı olarak kullanmak için izin verin.",
+                            color = TextMuted,
+                            fontSize = 13.sp,
+                            lineHeight = 18.sp
+                        )
+                        Button(
+                            onClick = onRequestPermission,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Text(
+                                text = "İzinleri Ver",
+                                maxLines = 1,
+                                softWrap = false,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
                     }
                 }
                 return@Column
             }
 
-            // Live Stream Telemetry Card
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            // Telemetry & Active Connection Card (2x2 clean grid — never overflows!)
+            SectionCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        MetricTile(
-                            "Video",
-                            if (!uiState.settings.videoEnabled) "Kapalı (Ses)"
-                            else "${uiState.settings.width}×${uiState.settings.height}"
+                        MetricCard(
+                            modifier = Modifier.weight(1f),
+                            label = "Çözünürlük",
+                            value = if (!uiState.settings.videoEnabled) "Kapalı"
+                            else "${uiState.settings.width}×${uiState.settings.height}",
+                            accent = if (uiState.settings.videoEnabled) AccentBlue else TextMuted
                         )
-                        MetricTile(
-                            "FPS",
-                            if (uiState.streaming && uiState.settings.videoEnabled) "${uiState.actualFps.toInt()} fps"
-                            else if (!uiState.settings.videoEnabled) "—"
-                            else "${uiState.settings.fps} hedef"
+                        MetricCard(
+                            modifier = Modifier.weight(1f),
+                            label = "Kare Hızı",
+                            value = if (!uiState.settings.videoEnabled) "Sadece Ses"
+                            else if (uiState.streaming && uiState.actualFps > 0f)
+                                String.format(Locale.US, "%.1f / %d FPS", uiState.actualFps, uiState.settings.fps)
+                            else "${uiState.settings.fps} FPS",
+                            accent = TextPrimary
                         )
-                        MetricTile(
-                            "Bitrate",
-                            if (uiState.streaming && uiState.settings.videoEnabled)
-                                String.format(Locale.US, "%.1f Mbps", uiState.bitrateMbps)
-                            else "—"
-                        )
-                        MetricTile("Pil / Isı", "${uiState.batteryPercent}% · ${uiState.batteryTempC.toInt()}°C")
                     }
 
-                    val camCount = uiState.capabilities?.cameras?.size ?: 0
-                    val maxProfile = uiState.capabilities?.cameras?.flatMap { it.videoProfiles }
-                        ?.maxByOrNull { it.width * it.height }
-                    val maxFpsOverall = uiState.capabilities?.cameras?.flatMap { it.videoProfiles }
-                        ?.flatMap { it.fpsList }?.maxOrNull() ?: 30
-                    Text(
-                        text = if (maxProfile != null) {
-                            "Algılanan: $camCount lens · Maks: ${maxProfile.width}×${maxProfile.height} · ${maxFpsOverall}fps"
-                        } else {
-                            "Kamera özellikleri taranıyor..."
-                        },
-                        fontSize = 12.sp,
-                        color = Color(0xFF94A3B8)
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        MetricCard(
+                            modifier = Modifier.weight(1f),
+                            label = "Bit Hızı",
+                            value = if (!uiState.settings.videoEnabled) "48 kHz PCM"
+                            else if (uiState.streaming && uiState.bitrateMbps > 0f)
+                                String.format(Locale.US, "%.1f Mbps", uiState.bitrateMbps)
+                            else "${uiState.settings.bitrateMbps.toInt()} Mbps",
+                            accent = TextPrimary
+                        )
+                        MetricCard(
+                            modifier = Modifier.weight(1f),
+                            label = "Pil / Sıcaklık",
+                            value = String.format(Locale.US, "%%%d · %.1f°C", uiState.batteryPercent, uiState.batteryTempC),
+                            accent = if (uiState.batteryTempC >= 43f) AccentRed
+                            else if (uiState.batteryTempC >= 39f) AccentAmber
+                            else AccentGreen
+                        )
+                    }
+
+                    val caps = uiState.capabilities
+                    if (caps != null) {
+                        val maxProf = caps.cameras.flatMap { it.videoProfiles }
+                            .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                        val maxFpsAll = caps.cameras.flatMap { it.videoProfiles }.flatMap { it.fpsList }.maxOrNull() ?: 30
+                        Surface(
+                            color = SurfaceSub,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, CardBorder)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "${caps.cameras.size} Lens · ${
+                                        if (maxProf != null) formatFriendlyResolution(maxProf.width, maxProf.height) else "-"
+                                    } · ${maxFpsAll} FPS",
+                                    fontSize = 11.sp,
+                                    color = TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${uiState.settings.codec.uppercase(Locale.US)} · A${caps.device.androidVersion}",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = AccentBlue,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
+                        }
+                    }
 
                     if (uiState.clientConnected) {
-                        OutlinedButton(
-                            onClick = onDisconnectClient,
+                        HorizontalDivider(color = CardBorder)
+                        Row(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(10.dp)
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Icon(Icons.Default.LinkOff, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("PC Bağlantısını Kes (${uiState.clientAddress})")
-                        }
-                    }
-                }
-            }
-
-            // Primary Wi-Fi Action: Scan QR Code on PC
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Default.QrCodeScanner, contentDescription = null, tint = Color(0xFF38BDF8))
-                            Text("Wi-Fi ile Hızlı Bağlan", fontWeight = FontWeight.SemiBold)
-                        }
-                        IconButton(onClick = onRefreshIp) {
-                            Icon(Icons.Default.Refresh, contentDescription = "IP Yenile", tint = Color(0xFF94A3B8))
-                        }
-                    }
-
-                    Text(
-                        text = "Bilgisayarınızdaki PhoneCam uygulamasında görünen QR kodu okutarak tek seferde bağlanabilirsiniz.",
-                        fontSize = 12.sp,
-                        color = Color(0xFF94A3B8)
-                    )
-
-                    Button(
-                        onClick = onOpenQrScanner,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(48.dp),
-                        shape = RoundedCornerShape(12.dp)
-                    ) {
-                        Icon(Icons.Default.QrCodeScanner, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("PC'deki QR Kodu Okut", fontWeight = FontWeight.Bold, fontSize = 15.sp)
-                    }
-
-                    HorizontalDivider(color = Color(0xFF243047))
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("Manuel IP (Alternatif)", fontSize = 11.sp, color = Color(0xFF94A3B8))
-                            Text(
-                                text = "${uiState.wifiIp}:${uiState.port}",
-                                fontSize = 16.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                color = Color(0xFF38BDF8)
-                            )
-                        }
-                        Text(
-                            text = "mDNS Aktif",
-                            fontSize = 11.sp,
-                            color = Color(0xFF34D399)
-                        )
-                    }
-
-                    // Optional PIN security toggle
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text("Manuel Wi-Fi PIN Koruması", fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                            Text(
-                                if (uiState.pinEnabled) "PIN: ${uiState.pinCode}" else "Aynı ağda doğrudan bağlantı",
-                                fontSize = 12.sp,
-                                color = if (uiState.pinEnabled) Color(0xFFFBBF24) else Color(0xFF94A3B8),
-                                fontFamily = if (uiState.pinEnabled) FontFamily.Monospace else FontFamily.Default
-                            )
-                        }
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            if (uiState.pinEnabled) {
-                                IconButton(onClick = onRegeneratePin) {
-                                    Icon(Icons.Default.Refresh, contentDescription = "Yeni PIN")
-                                }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Bağlı Bilgisayar",
+                                    fontSize = 11.sp,
+                                    color = TextMuted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = uiState.clientAddress,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = AccentGreen,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
-                            Switch(checked = uiState.pinEnabled, onCheckedChange = onTogglePin)
+                            OutlinedButton(
+                                onClick = onDisconnectClient,
+                                shape = RoundedCornerShape(10.dp),
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                                border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.45f)),
+                                colors = ButtonDefaults.outlinedButtonColors(contentColor = Color(0xFFFCA5A5)),
+                                modifier = Modifier.height(36.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.LinkOff,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    text = "Kes",
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
                 }
             }
 
-            // USB Cable Card
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-                shape = RoundedCornerShape(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.padding(16.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Icon(Icons.Default.Usb, contentDescription = null, tint = Color(0xFF34D399), modifier = Modifier.size(28.dp))
-                    Column {
-                        Text("USB Kablo Modu (En Düşük Gecikme)", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        Text(
-                            "Telefonu USB ile PC'ye bağlayın (USB Hata Ayıklama açık). PhoneCam PC uygulaması cihazı otomatik algılar ve 4K60 için en yüksek hızı sağlar.",
-                            fontSize = 12.sp,
-                            color = Color(0xFF94A3B8)
-                        )
-                    }
-                }
-            }
-
-            uiState.connectingQrTarget?.let { target ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF0C4A6E)),
-                    shape = RoundedCornerShape(12.dp)
-                ) {
+            // Wi-Fi Connection Card
+            SectionCard {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(18.dp),
-                            strokeWidth = 2.dp,
-                            color = Color(0xFF38BDF8)
+                        IconBadge(icon = Icons.Default.Wifi, tint = AccentBlue)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Wi-Fi Bağlantısı",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 15.sp,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "Aynı ağda otomatik algılanır",
+                                fontSize = 11.5.sp,
+                                color = TextMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = onRefreshIp,
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Refresh,
+                                contentDescription = "Yenile",
+                                tint = TextMuted,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    val endpoint = if (uiState.wifiIp == "0.0.0.0") "Wi-Fi bağlı değil" else "${uiState.wifiIp}:${uiState.port}"
+                    Surface(
+                        color = SurfaceSub,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, CardBorder)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "IP : Port",
+                                    fontSize = 11.sp,
+                                    color = TextMuted,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = endpoint,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = if (uiState.wifiIp == "0.0.0.0") Color(0xFF64748B) else AccentBlue,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (uiState.wifiIp != "0.0.0.0") {
+                                IconButton(
+                                    onClick = {
+                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("PhoneCam IP", endpoint))
+                                        Toast.makeText(context, "IP kopyalandı", Toast.LENGTH_SHORT).show()
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.ContentCopy,
+                                        contentDescription = "Kopyala",
+                                        tint = TextMuted,
+                                        modifier = Modifier.size(17.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = CardBorder)
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Bağlantı PIN Şifresi",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = TextPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = if (uiState.pinEnabled) uiState.pinCode else "Şifresiz bağlantı",
+                                fontSize = 12.sp,
+                                fontWeight = if (uiState.pinEnabled) FontWeight.Bold else FontWeight.Normal,
+                                color = if (uiState.pinEnabled) AccentAmber else TextMuted,
+                                fontFamily = if (uiState.pinEnabled) FontFamily.Monospace else FontFamily.Default,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (uiState.pinEnabled) {
+                            IconButton(
+                                onClick = onRegeneratePin,
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Refresh,
+                                    contentDescription = "Yeni PIN",
+                                    tint = AccentAmber,
+                                    modifier = Modifier.size(19.dp)
+                                )
+                            }
+                        }
+                        Switch(checked = uiState.pinEnabled, onCheckedChange = onTogglePin)
+                    }
+                }
+            }
+
+            // USB Card
+            SectionCard {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    IconBadge(icon = Icons.Default.Usb, tint = AccentGreen)
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "USB Kablo Bağlantısı",
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 14.5.sp,
+                            color = TextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "PC'ye bağlanılıyor ($target)...",
-                            color = Color(0xFFE0F2FE),
+                            text = "En düşük gecikmeli 8K/4K görüntü için USB kabloyla bağlayıp bilgisayar uygulamasından Bağlan'a tıklayın.",
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
+                            color = TextMuted,
+                            lineHeight = 16.5.sp
                         )
                     }
                 }
             }
 
             uiState.lastError?.let { err ->
-                Card(
-                    colors = CardDefaults.cardColors(containerColor = Color(0xFF3B1219)),
-                    shape = RoundedCornerShape(12.dp)
+                Surface(
+                    color = Color(0xFF3B1219),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AccentRed.copy(alpha = 0.4f))
                 ) {
-                    Text(
-                        text = err,
-                        color = Color(0xFFFCA5A5),
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(12.dp)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = Color(0xFFFCA5A5),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = err,
+                            color = Color(0xFFFCA5A5),
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
                 }
             }
 
-            // Bottom Actions
+            Spacer(Modifier.height(2.dp))
+
+            // Bottom Actions (fixed height + single line labels — never distort or wrap!)
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedButton(
                     onClick = onDimScreen,
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, CardBorder),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                 ) {
-                    Icon(Icons.Default.DarkMode, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        Icons.Default.DarkMode,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
                     Spacer(Modifier.width(6.dp))
-                    Text("Ekranı Karart")
+                    Text(
+                        text = "Karart",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Button(
                     onClick = onStopService,
                     colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-                    modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(46.dp),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                 ) {
-                    Icon(Icons.Default.PowerSettingsNew, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        Icons.Default.PowerSettingsNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(17.dp)
+                    )
                     Spacer(Modifier.width(6.dp))
-                    Text("Servisi Kapat")
+                    Text(
+                        text = "Kapat",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
         }
@@ -548,35 +755,104 @@ private fun PhoneCamScreen(
 }
 
 @Composable
-private fun StatusBadge(uiState: ServiceUiState) {
-    val (bg, dot, label) = when {
-        uiState.streaming && uiState.settings.videoEnabled -> Triple(Color(0xFF064E3B), Color(0xFF34D399), "CANLI")
-        uiState.streaming -> Triple(Color(0xFF422006), Color(0xFFFBBF24), "SADECE SES")
-        uiState.clientConnected -> Triple(Color(0xFF0C4A6E), Color(0xFF38BDF8), "BAĞLI")
-        else -> Triple(Color(0xFF1E293B), Color(0xFF94A3B8), "BEKLİYOR")
-    }
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(999.dp))
-            .background(bg)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
+private fun SectionCard(content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        color = SurfaceCard,
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, CardBorder)
     ) {
-        Box(
-            modifier = Modifier
-                .size(8.dp)
-                .clip(CircleShape)
-                .background(dot)
-        )
-        Text(label, fontSize = 12.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        Box(modifier = Modifier.padding(14.dp)) {
+            content()
+        }
     }
 }
 
 @Composable
-private fun MetricTile(title: String, value: String) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(title, fontSize = 11.sp, color = Color(0xFF94A3B8), textAlign = TextAlign.Center)
-        Text(value, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White, textAlign = TextAlign.Center)
+private fun IconBadge(icon: ImageVector, tint: Color) {
+    Surface(
+        color = tint.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, tint.copy(alpha = 0.28f)),
+        modifier = Modifier.size(36.dp)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(19.dp))
+        }
+    }
+}
+
+@Composable
+private fun StatusBadge(uiState: ServiceUiState) {
+    val (bg, dot, label) = when {
+        uiState.streaming && uiState.settings.videoEnabled -> Triple(Color(0xFF064E3B), AccentGreen, "YAYINDA")
+        uiState.streaming -> Triple(Color(0xFF422006), AccentAmber, "SES")
+        uiState.clientConnected -> Triple(Color(0xFF0C4A6E), AccentBlue, "BAĞLI")
+        else -> Triple(Color(0xFF1E293B), TextMuted, "HAZIR")
+    }
+    Surface(
+        color = bg,
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, dot.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(dot)
+            )
+            Text(
+                text = label,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color.White,
+                maxLines = 1,
+                softWrap = false
+            )
+        }
+    }
+}
+
+@Composable
+private fun MetricCard(
+    modifier: Modifier = Modifier,
+    label: String,
+    value: String,
+    accent: Color = TextPrimary
+) {
+    Surface(
+        modifier = modifier,
+        color = SurfaceSub,
+        shape = RoundedCornerShape(11.dp),
+        border = BorderStroke(1.dp, CardBorder)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 11.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                fontSize = 10.5.sp,
+                color = TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontSize = 13.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

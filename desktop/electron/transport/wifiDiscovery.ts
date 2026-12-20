@@ -17,9 +17,14 @@ export class WifiDiscovery extends EventEmitter {
     try {
       this.bonjour = new Bonjour();
       this.browser = this.bonjour.find({ type: 'phonecam', protocol: 'tcp' });
+      (this.browser as unknown as EventEmitter).on?.('error', () => {});
 
       this.browser.on('up', (service: Service) => {
-        const ipv4 = (service.addresses || []).find((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a)) || service.referer?.address;
+        const ipv4List = (service.addresses || []).filter((a) => /^\d+\.\d+\.\d+\.\d+$/.test(a));
+        const ipv4 =
+          ipv4List.find((a) => !a.startsWith('169.254.')) ||
+          ipv4List[0] ||
+          service.referer?.address;
         if (!ipv4) return;
         const txt = (service.txt || {}) as Record<string, string>;
         const port = service.port || 9876;

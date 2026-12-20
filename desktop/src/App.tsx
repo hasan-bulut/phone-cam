@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { TopBar } from './components/TopBar';
 import { ConnectionView } from './components/ConnectionView';
 import { VideoCanvas } from './components/VideoCanvas';
-import { ControlSidebar } from './components/ControlSidebar';
+import { ControlSidebar, VcamResolutionPreset } from './components/ControlSidebar';
 import { useVideoDecoder } from './hooks/useVideoDecoder';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
 import { Lang, translations } from './i18n';
@@ -12,16 +12,39 @@ import {
   ConnectionStatus,
   DeviceCapabilities,
   DiscoveredDevice,
-  QrPairingInfo,
   RecordingStatus,
   TelemetryData,
   VirtualCamStatus,
 } from './types';
 
+function resolveVcamDimensions(
+  preset: VcamResolutionPreset,
+  settings: CameraSettings | null
+): { width: number; height: number; fps: number } {
+  const targetFps = Math.min(60, Math.max(15, settings?.fps || 30));
+  if (preset === 'auto') {
+    let rawW = Math.max(320, settings?.width || 1920);
+    let rawH = Math.max(240, settings?.height || 1080);
+    const maxW = 3840;
+    const maxH = 2160;
+    if (rawW > maxW || rawH > maxH) {
+      const scale = Math.min(maxW / rawW, maxH / rawH);
+      rawW = Math.round(rawW * scale);
+      rawH = Math.round(rawH * scale);
+    }
+    return {
+      width: Math.max(320, Math.min(maxW, rawW - (rawW % 2))),
+      height: Math.max(240, Math.min(maxH, rawH - (rawH % 2))),
+      fps: targetFps,
+    };
+  }
+  const [w, h] = preset.split('x').map(Number);
+  return { width: w || 1920, height: h || 1080, fps: targetFps };
+}
+
 export default function App() {
   const [lang, setLang] = useState<Lang>('tr');
   const [devices, setDevices] = useState<DiscoveredDevice[]>([]);
-  const [qrInfo, setQrInfo] = useState<QrPairingInfo | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>({ state: 'disconnected' });
   const [capabilities, setCapabilities] = useState<DeviceCapabilities | null>(null);
   const [settings, setSettings] = useState<CameraSettings | null>(null);
@@ -33,25 +56,13 @@ export default function App() {
 
   const [vcamStatus, setVcamStatus] = useState<VirtualCamStatus>({
     active: false,
-    backend: 'none',
-    availableBackends: [],
-    phonecamDriverInstalled: false,
-    audioBridgeActive: false,
+    driverInstalled: false,
+    cameraDriverInstalled: false,
     width: 1920,
     height: 1080,
     fps: 30,
   });
-  const [vcamTarget, setVcamTarget] = useState<{
-    width: number;
-    height: number;
-    fps: number;
-    backend: 'phonecam' | 'obs' | 'unity';
-  }>({
-    width: 1920,
-    height: 1080,
-    fps: 60,
-    backend: 'phonecam',
-  });
+  const [vcamPreset, setVcamPreset] = useState<VcamResolutionPreset>('auto');
   const [recordingStatus, setRecordingStatus] = useState<RecordingStatus>({
     recording: false,
     durationSec: 0,
@@ -61,6 +72,7 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const pendingPatchRef = useRef<Partial<CameraSettings>>({});
+  const lastContinuousEditRef = useRef<Partial<Record<keyof CameraSettings, { value: unknown; ts: number }>>>({});
   const patchTimerRef = useRef<number | null>(null);
   const previewEnabledRef = useRef(previewEnabled);
   const videoEnabledRef = useRef(true);
@@ -73,7 +85,6 @@ export default function App() {
   const { feedPacket, resetDecoder, decodedDimensions, decoderError } = useVideoDecoder(canvasRef, {
     rotation: settings?.rotation || 0,
     mirrorH: settings?.mirrorH || false,
-    mirrorV: settings?.mirrorV || false,
   });
 
   const audioPlayer = useAudioPlayer();
@@ -107,50 +118,64 @@ export default function App() {
     if (!window.phonecam) return;
 
     void window.phonecam.getDevices().then(setDevices);
-    void window.phonecam.getQrPairingInfo().then(setQrInfo);
     void window.phonecam.listPresets().then(setPresets);
-    void window.phonecam.getVcamStatus().then((st) => {
-      setVcamStatus(st);
-      if (st.phonecamDriverInstalled) {
-        setVcamTarget((prev) => ({ ...prev, backend: 'phonecam' }));
-      } else if (st.availableBackends.length > 0) {
-        setVcamTarget((prev) => ({ ...prev, backend: st.availableBackends[0] }));
-      }
-    });
+    void window.phonecam.getVcamStatus().then(setVcamStatus);
     void window.phonecam.getRecordingStatus().then(setRecordingStatus);
+    void window.phonecam.setPreviewEnabled(true);
 
     const unsubs = [
       window.phonecam.onDevices(setDevices),
       window.phonecam.onConnectionStatus((st) => {
         setConnection(st);
         if (st.state === 'disconnected') {
+          if (patchTimerRef.current !== null) {
+            window.clearTimeout(patchTimerRef.current);
+            patchTimerRef.current = null;
+          }
+          pendingPatchRef.current = {};
+          lastContinuousEditRef.current = {};
           setCapabilities(null);
           setSettings(null);
           setTelemetry(null);
+          audioPlayer.resetVu();
           resetDecoder();
-          void window.phonecam.getQrPairingInfo().then(setQrInfo);
         }
       }),
       window.phonecam.onCapabilities((caps) => {
+        if (patchTimerRef.current !== null) {
+          window.clearTimeout(patchTimerRef.current);
+          patchTimerRef.current = null;
+        }
+        pendingPatchRef.current = {};
+        lastContinuousEditRef.current = {};
         setCapabilities(caps);
         if (caps.currentState) {
           setSettings({ ...caps.currentState, videoEnabled: caps.currentState.videoEnabled ?? true });
         }
       }),
       window.phonecam.onStateSync(({ settings: s }) => {
-        const normalized = { ...s, videoEnabled: s.videoEnabled ?? true };
-        setSettings(normalized);
-        if (!normalized.videoEnabled) {
+        const normalized: CameraSettings = { ...s, videoEnabled: s.videoEnabled ?? true };
+        const now = performance.now();
+        const recent = lastContinuousEditRef.current;
+        for (const key of Object.keys(recent) as Array<keyof CameraSettings>) {
+          const entry = recent[key];
+          if (entry && now - entry.ts < 350) {
+            (normalized as unknown as Record<string, unknown>)[key] = entry.value;
+          } else {
+            delete recent[key];
+          }
+        }
+        const mergedWithPending = { ...normalized, ...pendingPatchRef.current };
+        setSettings(mergedWithPending);
+        if (!mergedWithPending.videoEnabled) {
           resetDecoder();
         }
       }),
       window.phonecam.onTelemetry(setTelemetry),
       window.phonecam.onPhoneError((err) => {
-        showToast(`${err.code}: ${err.message}`);
+        showToast(err.message);
       }),
-      window.phonecam.onVcamStatus((st) => {
-        setVcamStatus(st);
-      }),
+      window.phonecam.onVcamStatus(setVcamStatus),
       window.phonecam.onRecordingStatus(setRecordingStatus),
       window.phonecam.onVideoPacket((pkt) => {
         if (!previewEnabledRef.current || !videoEnabledRef.current) return;
@@ -162,7 +187,35 @@ export default function App() {
     return () => {
       unsubs.forEach((u) => u());
     };
-  }, [feedPacket, resetDecoder, audioPlayer.feedAudioPacket]);
+  }, [feedPacket, resetDecoder, audioPlayer.feedAudioPacket, audioPlayer.resetVu]);
+
+  // Keep Virtual Camera dimensions & FPS synced if source resolution/FPS/rotation changes
+  useEffect(() => {
+    if (!vcamStatus.active || !settings || !window.phonecam) return;
+    const target = resolveVcamDimensions(vcamPreset, settings);
+    if (
+      target.width !== vcamStatus.width ||
+      target.height !== vcamStatus.height ||
+      target.fps !== vcamStatus.fps
+    ) {
+      void window.phonecam.startVcam({
+        ...target,
+        mirrorH: settings.mirrorH,
+        rotation: settings.rotation,
+      });
+    }
+  }, [
+    vcamStatus.active,
+    vcamStatus.width,
+    vcamStatus.height,
+    vcamStatus.fps,
+    vcamPreset,
+    settings?.width,
+    settings?.height,
+    settings?.fps,
+    settings?.rotation,
+    settings?.mirrorH,
+  ]);
 
   const activeCamera =
     capabilities?.cameras.find((c) => c.id === settings?.cameraId) ||
@@ -176,16 +229,23 @@ export default function App() {
     }
 
     const keys = Object.keys(patch) as Array<keyof CameraSettings>;
-    const isContinuousOnly = keys.every(
-      (k) =>
-        k === 'zoom' ||
-        k === 'bitrateMbps' ||
-        k === 'iso' ||
-        k === 'kelvin' ||
-        k === 'manualFocusDistance' ||
-        k === 'evCompensation' ||
-        k === 'torchStrength'
-    );
+    const isContinuousKey = (k: keyof CameraSettings) =>
+      k === 'zoom' ||
+      k === 'bitrateMbps' ||
+      k === 'iso' ||
+      k === 'kelvin' ||
+      k === 'manualFocusDistance' ||
+      k === 'evCompensation' ||
+      k === 'torchStrength';
+
+    const now = performance.now();
+    for (const k of keys) {
+      if (isContinuousKey(k)) {
+        lastContinuousEditRef.current[k] = { value: patch[k], ts: now };
+      }
+    }
+
+    const isContinuousOnly = keys.every(isContinuousKey);
 
     if (!isContinuousOnly) {
       if (patchTimerRef.current !== null) {
@@ -215,10 +275,9 @@ export default function App() {
     setPreviewEnabled((prev) => {
       const next = !prev;
       previewEnabledRef.current = next;
+      void window.phonecam?.setPreviewEnabled(next);
       if (!next) {
         resetDecoder();
-      } else {
-        void window.phonecam?.requestKeyframe();
       }
       return next;
     });
@@ -228,10 +287,9 @@ export default function App() {
     if (!window.phonecam || installingDriver) return;
     setInstallingDriver(true);
     try {
-      const res = await window.phonecam.installPhoneCamDriver();
+      const res = await window.phonecam.installDriver();
       setVcamStatus(res.status);
       if (res.ok) {
-        setVcamTarget((prev) => ({ ...prev, backend: 'phonecam' }));
         showToast(t.driverInstallSuccess);
       } else if (res.error) {
         showToast(res.error);
@@ -245,11 +303,24 @@ export default function App() {
     if (!window.phonecam || installingDriver) return;
     setInstallingDriver(true);
     try {
-      const res = await window.phonecam.uninstallPhoneCamDriver();
+      const res = await window.phonecam.uninstallDriver();
       setVcamStatus(res.status);
       if (res.error) showToast(res.error);
     } finally {
       setInstallingDriver(false);
+    }
+  };
+
+  const handleChangeVcamPreset = async (nextPreset: VcamResolutionPreset) => {
+    setVcamPreset(nextPreset);
+    if (vcamStatus.active && window.phonecam) {
+      const dims = resolveVcamDimensions(nextPreset, settings);
+      const st = await window.phonecam.startVcam({
+        ...dims,
+        mirrorH: settings?.mirrorH,
+        rotation: settings?.rotation,
+      });
+      if (st.error) showToast(st.error);
     }
   };
 
@@ -258,10 +329,10 @@ export default function App() {
     if (vcamStatus.active) {
       await window.phonecam.stopVcam();
     } else {
+      const dims = resolveVcamDimensions(vcamPreset, settings);
       const st = await window.phonecam.startVcam({
-        ...vcamTarget,
+        ...dims,
         mirrorH: settings?.mirrorH,
-        mirrorV: settings?.mirrorV,
         rotation: settings?.rotation,
       });
       if (st.error) showToast(st.error);
@@ -285,7 +356,23 @@ export default function App() {
       showToast(t.noFrameSnapshot);
       return;
     }
-    const dataUrl = canvasRef.current.toDataURL('image/png');
+    const canvas = canvasRef.current;
+    const dataUrl = await new Promise<string | null>((resolve) => {
+      canvas.toBlob((blob) => {
+        if (!blob) {
+          resolve(null);
+          return;
+        }
+        const reader = new FileReader();
+        reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+        reader.onerror = () => resolve(null);
+        reader.readAsDataURL(blob);
+      }, 'image/png');
+    });
+    if (!dataUrl) {
+      showToast(t.noFrameSnapshot);
+      return;
+    }
     const res = await window.phonecam.saveSnapshot(dataUrl);
     if (res.ok && res.filePath) {
       showToast(`${t.photoSavedToast}: ${res.filePath}`);
@@ -315,7 +402,7 @@ export default function App() {
         onToggleCamera={() => settings && handleUpdateParams({ videoEnabled: !settings.videoEnabled })}
         onToggleMic={() => settings && handleUpdateParams({ audioEnabled: !settings.audioEnabled })}
         onTogglePreview={handleTogglePreview}
-        onToggleVcam={handleToggleVcam}
+        onToggleVcam={() => void handleToggleVcam()}
         onToggleRecord={handleToggleRecord}
         onSnapshot={handleSnapshot}
         onToggleScreenDim={() => settings && handleUpdateParams({ screenDim: !settings.screenDim })}
@@ -327,25 +414,13 @@ export default function App() {
           lang={lang}
           devices={devices}
           connection={connection}
-          qrInfo={qrInfo}
           vcamStatus={vcamStatus}
           installingDriver={installingDriver}
           onRefresh={() => void window.phonecam?.refreshDevices().then(setDevices)}
-          onSelectQrIp={(ip) => void window.phonecam?.setQrIp(ip).then(setQrInfo)}
-          onRegenerateQr={() => void window.phonecam?.regenerateQrToken().then(setQrInfo)}
-          onAllowFirewall={async () => {
-            const res = await window.phonecam?.allowQrFirewall();
-            if (res?.ok) {
-              showToast(t.qrFirewallSuccess);
-            } else if (res?.error) {
-              showToast(res.error);
-            }
-          }}
           onInstallDriver={handleInstallDriver}
           onConnectUsb={(serial, pin) => void window.phonecam?.connectUsb(serial, pin)}
           onConnectWifi={(host, port, pin) => void window.phonecam?.connectWifi(host, port, pin)}
           onSubmitPin={(pin) => void window.phonecam?.submitPin(pin)}
-          onLoadDemo={(profile) => void window.phonecam?.loadDemoProfile(profile)}
         />
       ) : (
         <main className="flex-1 flex min-h-0 overflow-hidden">
@@ -355,6 +430,7 @@ export default function App() {
             activeCamera={activeCamera}
             settings={settings}
             telemetry={telemetry}
+            decodedDimensions={decodedDimensions}
             decoderError={decoderError}
             hasFrames={decodedDimensions !== null}
             previewEnabled={previewEnabled}
@@ -379,18 +455,11 @@ export default function App() {
             onUpdateAudioGain={audioPlayer.updateGain}
             audioVuLevel={audioPlayer.vuLevel}
             audioOutputDevices={audioPlayer.outputDevices}
-            detectedVirtualCable={audioPlayer.detectedVirtualCable}
-            onActivateVirtualCable={() => {
-              void audioPlayer.activateVirtualCable().then((ok) => {
-                if (ok) showToast(t.virtualCableActivated);
-              });
-            }}
             selectedAudioDeviceId={audioPlayer.selectedDeviceId}
             onSelectAudioDevice={(id) => void audioPlayer.selectOutputDevice(id)}
-            onOpenVbCableDownload={() => void window.phonecam?.openExternalUrl('https://vb-audio.com/Cable/')}
             vcamStatus={vcamStatus}
-            vcamTarget={vcamTarget}
-            onChangeVcamTarget={setVcamTarget}
+            vcamPreset={vcamPreset}
+            onChangeVcamPreset={(next) => void handleChangeVcamPreset(next)}
             onToggleVcam={handleToggleVcam}
             installingDriver={installingDriver}
             onInstallDriver={handleInstallDriver}

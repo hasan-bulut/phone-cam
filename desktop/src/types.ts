@@ -12,7 +12,6 @@ export type {
   CameraSettings,
   TelemetryData,
   DiscoveredDevice,
-  QrPairingInfo,
   CameraPreset,
   VirtualCamStatus,
   RecordingStatus,

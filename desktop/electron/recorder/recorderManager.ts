@@ -7,9 +7,12 @@ import { RecordingStatus } from '../sharedTypes';
 
 export class RecorderManager extends EventEmitter {
   private ffmpegProc: ChildProcess | null = null;
+  private stoppingPromise: Promise<RecordingStatus> | null = null;
   private statusTimer: NodeJS.Timeout | null = null;
   private startTimeMs = 0;
   private cachedConfigNal: Buffer | null = null;
+  private cachedConfigCodec: 'h264' | 'hevc' | null = null;
+  private activeCodec: 'h264' | 'hevc' = 'h264';
   private waitingForKeyframe = true;
   private status: RecordingStatus = {
     recording: false,
@@ -24,14 +27,34 @@ export class RecorderManager extends EventEmitter {
   private resolveFfmpeg(): string {
     const candidates = [
       path.join(this.resourcesPath, 'bin', 'ffmpeg.exe'),
+      path.resolve(__dirname, '..', '..', '..', 'native', 'vcam-bridge', 'bin', 'ffmpeg.exe'),
+      path.resolve(process.cwd(), '..', 'native', 'vcam-bridge', 'bin', 'ffmpeg.exe'),
       path.resolve(process.cwd(), 'bin', 'ffmpeg.exe'),
+      path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
+      'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
       'C:\\msys64\\ucrt64\\bin\\ffmpeg.exe',
       'C:\\Program Files\\ffmpeg\\bin\\ffmpeg.exe',
     ];
     for (const c of candidates) {
-      if (fs.existsSync(c)) return c;
+      if (c && fs.existsSync(c)) return c;
     }
     return 'ffmpeg';
+  }
+
+  private buildUniqueMediaPath(prefix: string, ext: string): string {
+    const dir = this.getOutputDir();
+    const now = new Date();
+    const pad2 = (n: number) => String(n).padStart(2, '0');
+    const pad3 = (n: number) => String(n).padStart(3, '0');
+    const stamp =
+      `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}_` +
+      `${pad2(now.getHours())}-${pad2(now.getMinutes())}-${pad2(now.getSeconds())}-${pad3(now.getMilliseconds())}`;
+    let candidate = path.join(dir, `${prefix}_${stamp}.${ext}`);
+    let suffix = 1;
+    while (fs.existsSync(candidate)) {
+      candidate = path.join(dir, `${prefix}_${stamp}_${suffix++}.${ext}`);
+    }
+    return candidate;
   }
 
   getOutputDir(): string {
@@ -46,14 +69,15 @@ export class RecorderManager extends EventEmitter {
 
   resetStreamState() {
     this.cachedConfigNal = null;
+    this.cachedConfigCodec = null;
     this.waitingForKeyframe = true;
   }
 
   startRecording(opts: { fps: number; codec: 'h264' | 'hevc' }): RecordingStatus {
     if (this.status.recording) return this.getStatus();
 
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const outPath = path.join(this.getOutputDir(), `PhoneCam_${stamp}.mp4`);
+    const outPath = this.buildUniqueMediaPath('PhoneCam', 'mp4');
+    this.activeCodec = opts.codec === 'hevc' ? 'hevc' : 'h264';
 
     // Zero-copy remux: direct H.264/HEVC stream into fragmented MP4 (safe even if power lost!)
     const args = [
@@ -140,12 +164,23 @@ export class RecorderManager extends EventEmitter {
   feedVideoPacket(flags: number, data: Buffer) {
     const isConfig = (flags & 0x01) !== 0;
     const isKey = (flags & 0x02) !== 0;
+    const packetCodec: 'h264' | 'hevc' = (flags & 0x04) !== 0 ? 'hevc' : 'h264';
 
     if (isConfig) {
       this.cachedConfigNal = Buffer.from(data);
+      this.cachedConfigCodec = packetCodec;
+    } else if (this.cachedConfigCodec && this.cachedConfigCodec !== packetCodec) {
+      this.cachedConfigNal = null;
+      this.cachedConfigCodec = null;
     }
 
     if (!this.status.recording || !this.ffmpegProc?.stdin?.writable) return;
+
+    if (packetCodec !== this.activeCodec) {
+      // Codec changed mid-recording; finalize current MP4 cleanly rather than corrupting the stream
+      void this.stopRecording();
+      return;
+    }
 
     if (this.waitingForKeyframe) {
       if (isConfig) {
@@ -154,7 +189,7 @@ export class RecorderManager extends EventEmitter {
       }
       if (!isKey) return;
       try {
-        if (this.cachedConfigNal) {
+        if (this.cachedConfigNal && this.cachedConfigCodec === this.activeCodec) {
           this.ffmpegProc.stdin.write(this.cachedConfigNal);
         }
         this.ffmpegProc.stdin.write(data);
@@ -173,22 +208,26 @@ export class RecorderManager extends EventEmitter {
   }
 
   stopRecording(): Promise<RecordingStatus> {
-    return new Promise((resolve) => {
-      const proc = this.ffmpegProc;
-      if (!proc) {
-        this.cleanupState();
-        resolve(this.getStatus());
-        return;
-      }
+    if (this.stoppingPromise) return this.stoppingPromise;
+    const proc = this.ffmpegProc;
+    if (!proc) {
+      this.cleanupState();
+      return Promise.resolve(this.getStatus());
+    }
 
+    this.stoppingPromise = new Promise((resolve) => {
+      let settled = false;
       const done = () => {
+        if (settled) return;
+        settled = true;
+        this.stoppingPromise = null;
         this.cleanupState();
         resolve(this.getStatus());
       };
 
       const timeout = setTimeout(() => {
         try {
-          proc.kill();
+          if (proc.exitCode === null) proc.kill();
         } catch {
           // ignore
         }
@@ -207,13 +246,20 @@ export class RecorderManager extends EventEmitter {
         done();
       }
     });
+    return this.stoppingPromise;
   }
 
   saveSnapshotPng(dataUrl: string): string {
-    const base64 = dataUrl.replace(/^data:image\/\w+;base64,/, '');
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const outPath = path.join(this.getOutputDir(), `PhoneCam_Photo_${stamp}.png`);
-    fs.writeFileSync(outPath, Buffer.from(base64, 'base64'));
+    const match = /^data:image\/png;base64,(.+)$/.exec(dataUrl || '');
+    if (!match || !match[1]) {
+      throw new Error('Geçersiz görüntü verisi.');
+    }
+    const buf = Buffer.from(match[1], 'base64');
+    if (buf.length === 0) {
+      throw new Error('Boş görüntü verisi.');
+    }
+    const outPath = this.buildUniqueMediaPath('PhoneCam_Photo', 'png');
+    fs.writeFileSync(outPath, buf);
     return outPath;
   }
 
@@ -229,13 +275,16 @@ export class RecorderManager extends EventEmitter {
     try {
       if (finalPath && fs.existsSync(finalPath)) {
         finalSize = fs.statSync(finalPath).size;
+        if (finalSize === 0) {
+          fs.unlinkSync(finalPath);
+        }
       }
     } catch {
       // ignore
     }
     this.status = {
       recording: false,
-      filePath: finalPath,
+      filePath: finalSize > 0 ? finalPath : undefined,
       durationSec: this.status.durationSec,
       sizeBytes: finalSize,
       error: errorMessage,

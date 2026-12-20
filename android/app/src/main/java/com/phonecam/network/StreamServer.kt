@@ -1,16 +1,22 @@
 package com.phonecam.network
 
+import android.os.Looper
 import android.util.Log
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.BufferedOutputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 interface StreamServerListener {
-    fun onClientConnected(remoteAddress: String, trustedViaQr: Boolean)
+    fun onClientConnected(remoteAddress: String)
     fun onClientDisconnected()
     fun onControlMessage(json: JSONObject, writer: PacketWriter)
     fun onServerError(message: String)
@@ -23,7 +29,7 @@ class StreamServer(
     companion object {
         private const val TAG = "StreamServer"
         const val DEFAULT_PORT = 9876
-        private const val CLIENT_READ_TIMEOUT_MS = 4_500
+        private const val CLIENT_READ_TIMEOUT_MS = 8_500
     }
 
     private class ClientSession(
@@ -37,6 +43,9 @@ class StreamServer(
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private val sessionLock = Any()
+    private val asyncTxExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PhoneCam-AsyncTx").apply { isDaemon = true }
+    }
 
     @Volatile
     private var activeSession: ClientSession? = null
@@ -60,12 +69,12 @@ class StreamServer(
                         if (running.get()) Log.w(TAG, "Accept error: ${e.message}")
                         break
                     }
-                    attachSocket(client, trustedViaQr = false)
+                    attachSocket(client)
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Server fatal error: ${e.message}", e)
                 if (running.get()) {
-                    listener.onServerError("TCP sunucu başlatılamadı (port $port): ${e.message}")
+                    listener.onServerError("Bağlantı servisi başlatılamadı (port $port): ${e.message}")
                 }
             } finally {
                 running.set(false)
@@ -74,77 +83,20 @@ class StreamServer(
         }, "PhoneCam-TcpAccept").apply { start() }
     }
 
-    /**
-     * Connects outbound from the phone to the PC's reverse QR pairing server.
-     * Tries each candidate LAN IP in order so multi-adapter PCs (Wi-Fi + VPN/Ethernet) pair seamlessly.
-     */
-    fun connectToPc(
-        hosts: List<String>,
-        pcPort: Int,
-        token: String,
-        displayName: String,
-        onError: (String) -> Unit
-    ) {
-        Thread({
-            var lastErr = "PC'ye ulaşılamadı"
-            val targets = hosts.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
-            val timeoutPerHost = if (targets.size > 1) 2800 else 5000
-
-            for (host in targets) {
-                var sock: Socket? = null
-                try {
-                    val s = Socket()
-                    sock = s
-                    s.connect(InetSocketAddress(host, pcPort), timeoutPerHost)
-                    s.tcpNoDelay = true
-                    s.sendBufferSize = 512 * 1024
-                    s.receiveBufferSize = 128 * 1024
-                    s.keepAlive = true
-                    s.soTimeout = CLIENT_READ_TIMEOUT_MS
-
-                    val writer = PacketWriter(s.getOutputStream())
-                    writer.writeControl(JSONObject().apply {
-                        put("op", "PAIR_HELLO")
-                        put("token", token)
-                        put("name", displayName)
-                        put("protocolVersion", 1)
-                    })
-
-                    attachSocket(s, trustedViaQr = true, existingWriter = writer)
-                    return@Thread
-                } catch (e: Exception) {
-                    Log.w(TAG, "Outbound QR connect to $host:$pcPort failed: ${e.message}")
-                    lastErr = "PC'ye bağlanılamadı ($host:$pcPort): ${e.message}"
-                    try {
-                        sock?.close()
-                    } catch (_: Exception) {
-                    }
-                }
-            }
-            onError(lastErr)
-        }, "PhoneCam-QrDial").start()
-    }
-
-    private fun attachSocket(
-        socket: Socket,
-        trustedViaQr: Boolean,
-        existingWriter: PacketWriter? = null
-    ) {
+    private fun attachSocket(socket: Socket) {
         val writer: PacketWriter
-        val remote = socket.remoteSocketAddress?.toString() ?: "unknown"
+        val remote = socket.hostStringOrAddress()
         try {
             socket.tcpNoDelay = true
-            socket.sendBufferSize = 512 * 1024
+            socket.sendBufferSize = 1024 * 1024
             socket.receiveBufferSize = 128 * 1024
             socket.keepAlive = true
             socket.soTimeout = CLIENT_READ_TIMEOUT_MS
-            writer = existingWriter ?: PacketWriter(socket.getOutputStream())
+            // BufferedOutputStream coalesces 14-byte packet header + payload into one syscall/TCP burst
+            writer = PacketWriter(BufferedOutputStream(socket.getOutputStream(), 65536))
         } catch (e: Exception) {
             Log.w(TAG, "Failed to initialize client ($remote): ${e.message}")
-            try {
-                socket.close()
-            } catch (_: Exception) {
-            }
+            closeSocketQuietly(socket)
             return
         }
 
@@ -155,36 +107,21 @@ class StreamServer(
             activeSession = session
         }
 
-        // Silently close previous session without firing stale disconnect after new client is already active
         if (previous != null) {
             previous.disconnectNotified.set(true)
             closeSocketQuietly(previous.socket)
         }
 
-        Log.i(TAG, "Client connected: $remote (viaQR=$trustedViaQr)")
-        listener.onClientConnected(remote, trustedViaQr)
+        Log.i(TAG, "Client connected: $remote")
+        listener.onClientConnected(remote)
 
         Thread({
             try {
                 val reader = PacketReader(socket.getInputStream())
                 while (!socket.isClosed && activeSession === session) {
                     val packet = reader.readPacket()
-                    when (packet.type) {
-                        PacketType.PING -> writer.writePong(packet.timestampUs)
-                        PacketType.BYE -> {
-                            Log.i(TAG, "Received graceful BYE from $remote")
-                            break
-                        }
-                        PacketType.CONTROL -> {
-                            val text = String(packet.payload, StandardCharsets.UTF_8)
-                            val json = JSONObject(text)
-                            if (json.optString("op") == "DISCONNECT") {
-                                Log.i(TAG, "Received graceful DISCONNECT from $remote")
-                                break
-                            }
-                            listener.onControlMessage(json, writer)
-                        }
-                        else -> Unit
+                    if (!dispatchIncomingPacket(packet, writer, remote)) {
+                        break
                     }
                 }
             } catch (e: Exception) {
@@ -193,6 +130,44 @@ class StreamServer(
                 terminateSession(session, sendBye = false)
             }
         }, "PhoneCam-ClientReader").start()
+    }
+
+    private fun Socket.hostStringOrAddress(): String {
+        val addr = inetAddress?.hostAddress
+        if (!addr.isNullOrEmpty()) {
+            return if (addr == "127.0.0.1") "USB Kablo" else addr
+        }
+        return remoteSocketAddress?.toString()?.removePrefix("/") ?: "Bilgisayar"
+    }
+
+    private fun dispatchIncomingPacket(
+        packet: FramePacket,
+        writer: PacketWriter,
+        remote: String
+    ): Boolean {
+        when (packet.type) {
+            PacketType.PING -> writer.writePong(packet.timestampUs)
+            PacketType.BYE -> {
+                Log.i(TAG, "Received graceful BYE from $remote")
+                return false
+            }
+            PacketType.CONTROL -> {
+                val text = String(packet.payload, StandardCharsets.UTF_8)
+                val json = try {
+                    JSONObject(text)
+                } catch (e: JSONException) {
+                    Log.w(TAG, "Ignoring malformed control JSON from $remote: ${e.message}")
+                    return true
+                }
+                if (json.optString("op") == "DISCONNECT") {
+                    Log.i(TAG, "Received graceful DISCONNECT from $remote")
+                    return false
+                }
+                listener.onControlMessage(json, writer)
+            }
+            else -> Unit
+        }
+        return true
     }
 
     private fun terminateSession(session: ClientSession, sendBye: Boolean) {
@@ -217,14 +192,22 @@ class StreamServer(
 
     fun disconnectClient() {
         val cur = activeSession ?: return
-        terminateSession(cur, sendBye = true)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                asyncTxExecutor.execute { terminateSession(cur, sendBye = true) }
+            } catch (_: Exception) {
+                terminateSession(cur, sendBye = false)
+            }
+        } else {
+            terminateSession(cur, sendBye = true)
+        }
     }
 
     fun sendVideo(flags: Byte, timestampUs: Long, data: ByteArray, length: Int) {
         val session = activeSession ?: return
         try {
             session.writer.writePacket(PacketType.VIDEO, flags, timestampUs, data, 0, length)
-        } catch (_: IOException) {
+        } catch (_: Exception) {
             terminateSession(session, sendBye = false)
         }
     }
@@ -233,16 +216,31 @@ class StreamServer(
         val session = activeSession ?: return
         try {
             session.writer.writePacket(PacketType.AUDIO, flags, timestampUs, data, 0, length)
-        } catch (_: IOException) {
+        } catch (_: Exception) {
             terminateSession(session, sendBye = false)
         }
     }
 
     fun sendControl(json: JSONObject) {
         val session = activeSession ?: return
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            try {
+                asyncTxExecutor.execute {
+                    if (activeSession === session) {
+                        try {
+                            session.writer.writeControl(json)
+                        } catch (_: Exception) {
+                            terminateSession(session, sendBye = false)
+                        }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            return
+        }
         try {
             session.writer.writeControl(json)
-        } catch (_: IOException) {
+        } catch (_: Exception) {
             terminateSession(session, sendBye = false)
         }
     }
@@ -268,8 +266,28 @@ class StreamServer(
 
     fun stop() {
         running.set(false)
-        disconnectClient()
+        val cur = activeSession
         closeServerSocket()
+        if (cur != null) {
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                val latch = CountDownLatch(1)
+                try {
+                    asyncTxExecutor.execute {
+                        try {
+                            terminateSession(cur, sendBye = true)
+                        } finally {
+                            latch.countDown()
+                        }
+                    }
+                    latch.await(250, TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                    terminateSession(cur, sendBye = false)
+                }
+            } else {
+                terminateSession(cur, sendBye = true)
+            }
+        }
+        asyncTxExecutor.shutdown()
         try {
             acceptThread?.join(500)
         } catch (_: InterruptedException) {

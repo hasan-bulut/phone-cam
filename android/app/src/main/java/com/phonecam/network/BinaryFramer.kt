@@ -1,5 +1,6 @@
 package com.phonecam.network
 
+import android.os.SystemClock
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.DataInputStream
@@ -61,7 +62,7 @@ class PacketWriter(private val out: OutputStream) {
     @Throws(IOException::class)
     fun writeControl(json: JSONObject) {
         val bytes = json.toString().toByteArray(StandardCharsets.UTF_8)
-        writePacket(PacketType.CONTROL, 0, System.nanoTime() / 1000L, bytes)
+        writePacket(PacketType.CONTROL, 0, SystemClock.elapsedRealtimeNanos() / 1000L, bytes)
     }
 
     @Throws(IOException::class)
@@ -71,7 +72,7 @@ class PacketWriter(private val out: OutputStream) {
 
     @Throws(IOException::class)
     fun writeBye() {
-        writePacket(PacketType.BYE, 0, System.nanoTime() / 1000L, ByteArray(0))
+        writePacket(PacketType.BYE, 0, SystemClock.elapsedRealtimeNanos() / 1000L, ByteArray(0))
     }
 }
 

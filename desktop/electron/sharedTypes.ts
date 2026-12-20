@@ -47,6 +47,7 @@ export interface WhiteBalanceCapability {
   manualKelvinSupported: boolean;
   kelvinMin: number;
   kelvinMax: number;
+  awbLockSupported?: boolean;
 }
 
 export interface StabilizationCapability {
@@ -58,6 +59,7 @@ export interface StabilizationCapability {
 export interface FlashCapability {
   supported: boolean;
   strengthControlSupported: boolean;
+  inSessionStrengthSupported?: boolean;
   maxStrength: number;
   defaultStrength?: number;
 }
@@ -67,9 +69,14 @@ export interface CameraCapability {
   facing: string;
   label: string;
   isLogicalMultiCamera: boolean;
+  isPhysicalSubCamera?: boolean;
+  parentLogicalId?: string;
   hardwareLevel: string;
   sensorOrientation: number;
   focalLengths: number[];
+  equivFocalMm?: number;
+  apertures?: number[];
+  sensorMp?: number;
   videoProfiles: VideoProfile[];
   zoom: ZoomCapability;
   focus: FocusCapability;
@@ -77,9 +84,6 @@ export interface CameraCapability {
   whiteBalance: WhiteBalanceCapability;
   stabilization: StabilizationCapability;
   flash: FlashCapability;
-  antiBandingModes: string[];
-  noiseReductionModes: string[];
-  edgeModes: string[];
 }
 
 export interface DeviceCapabilities {
@@ -98,7 +102,6 @@ export interface CameraSettings {
   fps: number;
   codec: string;
   bitrateMbps: number;
-  keyframeIntervalSec: number;
   audioEnabled: boolean;
   audioSource: string;
   audioChannels: number;
@@ -112,17 +115,14 @@ export interface CameraSettings {
   iso: number;
   exposureTimeNs: number;
   awbMode: string;
+  awbLock?: boolean;
   kelvin: number;
-  oisEnabled: boolean;
-  eisEnabled: boolean;
+  aperture?: number;
+  stabilizationEnabled: boolean;
   torchEnabled: boolean;
   torchStrength: number;
-  antiBanding: string;
-  noiseReduction: string;
-  edgeMode: string;
   rotation: number;
   mirrorH: boolean;
-  mirrorV: boolean;
   screenDim: boolean;
 }
 
@@ -159,22 +159,15 @@ export interface CameraPreset {
 
 export interface VirtualCamStatus {
   active: boolean;
-  backend: 'phonecam' | 'obs' | 'unity' | 'none';
-  availableBackends: Array<'phonecam' | 'obs' | 'unity'>;
-  phonecamDriverInstalled: boolean;
-  audioBridgeActive: boolean;
+  driverInstalled: boolean;
+  cameraDriverInstalled: boolean;
+  mfCameraInstalled?: boolean;
+  driver32Installed?: boolean;
+  driverNeedsUpdate?: boolean;
   width: number;
   height: number;
   fps: number;
   error?: string;
-}
-
-export interface QrPairingInfo {
-  ips: string[];
-  selectedIp: string;
-  port: number;
-  token: string;
-  uri: string;
 }
 
 export interface RecordingStatus {
