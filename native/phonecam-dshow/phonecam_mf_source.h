@@ -128,14 +128,33 @@ public:
     }
 
     HRESULT SetAllocator(IUnknown* pAllocator) {
+        std::thread toJoin;
+        IMFVideoSampleAllocator* oldAlloc = nullptr;
+        bool oldAllocInit = false;
+        {
+            std::lock_guard<std::mutex> lk(m_lock);
+            if (m_shutdown) return MF_E_SHUTDOWN;
+            if (m_worker.joinable()) {
+                m_workerRunning = false;
+                toJoin = std::move(m_worker);
+            }
+            oldAlloc = m_allocator;
+            oldAllocInit = m_allocatorInitialized;
+            m_allocator = nullptr;
+            m_allocatorInitialized = false;
+        }
+        if (toJoin.joinable()) {
+            m_cv.notify_all();
+            toJoin.join();
+        }
+        if (oldAlloc) {
+            if (oldAllocInit) {
+                oldAlloc->UninitializeSampleAllocator();
+            }
+            oldAlloc->Release();
+        }
         std::lock_guard<std::mutex> lk(m_lock);
         if (m_shutdown) return MF_E_SHUTDOWN;
-        if (m_allocator) {
-            m_allocator->UninitializeSampleAllocator();
-            m_allocator->Release();
-            m_allocator = nullptr;
-        }
-        m_allocatorInitialized = false;
         if (!pAllocator) return S_OK;
         return pAllocator->QueryInterface(IID_PPV_ARGS(&m_allocator));
     }
@@ -380,6 +399,7 @@ public:
     void Shutdown() {
         std::thread toJoin;
         IMFVideoSampleAllocator* allocToRelease = nullptr;
+        bool wasAllocInit = false;
         {
             std::lock_guard<std::mutex> lk(m_lock);
             if (m_shutdown) return;
@@ -388,6 +408,7 @@ public:
             m_workerRunning = false;
             ClearTokensLocked();
             allocToRelease = m_allocator;
+            wasAllocInit = m_allocatorInitialized;
             m_allocator = nullptr;
             m_allocatorInitialized = false;
             if (m_eventQueue) {
@@ -406,7 +427,9 @@ public:
         m_cv.notify_all();
         if (toJoin.joinable()) toJoin.join();
         if (allocToRelease) {
-            allocToRelease->UninitializeSampleAllocator();
+            if (wasAllocInit) {
+                allocToRelease->UninitializeSampleAllocator();
+            }
             allocToRelease->Release();
         }
     }
@@ -435,7 +458,7 @@ private:
             const uint32_t capBytes = hdr->slotCapacityBytes;
             const uint32_t slot = hdr->activeSlot % PHONECAM_VIDEO_SLOTS;
             const uint32_t slotOffset = hdr->slotOffsets[slot];
-            const uint64_t lastTick = hdr->lastFrameTickMs;
+            const uint64_t lastTick = PhoneCamReadTickMs(&hdr->lastFrameTickMs);
             const ULONGLONG nowMs = GetTickCount64();
             const size_t frameBytes = static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 2ULL;
 

@@ -42,8 +42,30 @@ function resolveVcamDimensions(
   return { width: w || 1920, height: h || 1080, fps: targetFps };
 }
 
+function getInitialLang(): Lang {
+  try {
+    const saved = window.localStorage.getItem('phonecam_lang');
+    if (saved === 'tr' || saved === 'en') return saved;
+  } catch {
+    // ignore
+  }
+  return navigator.language?.toLowerCase().startsWith('tr') ? 'tr' : 'en';
+}
+
+function getInitialVcamPreset(): VcamResolutionPreset {
+  try {
+    const saved = window.localStorage.getItem('phonecam_vcam_preset');
+    if (saved === 'auto' || saved === '3840x2160' || saved === '1920x1080' || saved === '1280x720') {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return 'auto';
+}
+
 export default function App() {
-  const [lang, setLang] = useState<Lang>('tr');
+  const [lang, setLang] = useState<Lang>(getInitialLang);
   const [devices, setDevices] = useState<DiscoveredDevice[]>([]);
   const [connection, setConnection] = useState<ConnectionStatus>({ state: 'disconnected' });
   const [capabilities, setCapabilities] = useState<DeviceCapabilities | null>(null);
@@ -62,7 +84,7 @@ export default function App() {
     height: 1080,
     fps: 30,
   });
-  const [vcamPreset, setVcamPreset] = useState<VcamResolutionPreset>('auto');
+  const [vcamPreset, setVcamPreset] = useState<VcamResolutionPreset>(getInitialVcamPreset);
   const [recordingStatus, setRecordingStatus] = useState<RecordingStatus>({
     recording: false,
     durationSec: 0,
@@ -71,6 +93,8 @@ export default function App() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const lastToastedVcamErrRef = useRef<string | undefined>(undefined);
+  const lastToastedRecErrRef = useRef<string | undefined>(undefined);
   const pendingPatchRef = useRef<Partial<CameraSettings>>({});
   const lastContinuousEditRef = useRef<Partial<Record<keyof CameraSettings, { value: unknown; ts: number }>>>({});
   const patchTimerRef = useRef<number | null>(null);
@@ -175,8 +199,24 @@ export default function App() {
       window.phonecam.onPhoneError((err) => {
         showToast(err.message);
       }),
-      window.phonecam.onVcamStatus(setVcamStatus),
-      window.phonecam.onRecordingStatus(setRecordingStatus),
+      window.phonecam.onVcamStatus((st) => {
+        setVcamStatus(st);
+        if (st.error && st.error !== lastToastedVcamErrRef.current) {
+          lastToastedVcamErrRef.current = st.error;
+          showToast(st.error);
+        } else if (!st.error) {
+          lastToastedVcamErrRef.current = undefined;
+        }
+      }),
+      window.phonecam.onRecordingStatus((st) => {
+        setRecordingStatus(st);
+        if (st.error && st.error !== lastToastedRecErrRef.current) {
+          lastToastedRecErrRef.current = st.error;
+          showToast(st.error);
+        } else if (!st.error) {
+          lastToastedRecErrRef.current = undefined;
+        }
+      }),
       window.phonecam.onVideoPacket((pkt) => {
         if (!previewEnabledRef.current || !videoEnabledRef.current) return;
         feedPacket(pkt);
@@ -239,6 +279,10 @@ export default function App() {
       k === 'torchStrength';
 
     const now = performance.now();
+    if (patch.cameraId !== undefined) {
+      // Clear previous lens continuous edit guards so Android's clamped ranges sync immediately
+      lastContinuousEditRef.current = {};
+    }
     for (const k of keys) {
       if (isContinuousKey(k)) {
         lastContinuousEditRef.current[k] = { value: patch[k], ts: now };
@@ -313,6 +357,11 @@ export default function App() {
 
   const handleChangeVcamPreset = async (nextPreset: VcamResolutionPreset) => {
     setVcamPreset(nextPreset);
+    try {
+      window.localStorage.setItem('phonecam_vcam_preset', nextPreset);
+    } catch {
+      // ignore
+    }
     if (vcamStatus.active && window.phonecam) {
       const dims = resolveVcamDimensions(nextPreset, settings);
       const st = await window.phonecam.startVcam({
@@ -320,7 +369,10 @@ export default function App() {
         mirrorH: settings?.mirrorH,
         rotation: settings?.rotation,
       });
-      if (st.error) showToast(st.error);
+      if (st.error && st.error !== lastToastedVcamErrRef.current) {
+        lastToastedVcamErrRef.current = st.error;
+        showToast(st.error);
+      }
     }
   };
 
@@ -335,7 +387,10 @@ export default function App() {
         mirrorH: settings?.mirrorH,
         rotation: settings?.rotation,
       });
-      if (st.error) showToast(st.error);
+      if (st.error && st.error !== lastToastedVcamErrRef.current) {
+        lastToastedVcamErrRef.current = st.error;
+        showToast(st.error);
+      }
     }
   };
 
@@ -346,7 +401,10 @@ export default function App() {
       if (st.filePath) showToast(`${t.savedToast}: ${st.filePath}`);
     } else {
       const st = await window.phonecam.startRecording();
-      if (st.error) showToast(st.error);
+      if (st.error && st.error !== lastToastedRecErrRef.current) {
+        lastToastedRecErrRef.current = st.error;
+        showToast(st.error);
+      }
     }
   };
 
@@ -391,7 +449,17 @@ export default function App() {
     <div className="h-screen w-screen flex flex-col bg-[#090D16] text-slate-100 overflow-hidden">
       <TopBar
         lang={lang}
-        onToggleLang={() => setLang((l) => (l === 'tr' ? 'en' : 'tr'))}
+        onToggleLang={() =>
+          setLang((l) => {
+            const next: Lang = l === 'tr' ? 'en' : 'tr';
+            try {
+              window.localStorage.setItem('phonecam_lang', next);
+            } catch {
+              // ignore
+            }
+            return next;
+          })
+        }
         connection={connection}
         capabilities={capabilities}
         settings={settings}
@@ -421,6 +489,7 @@ export default function App() {
           onConnectUsb={(serial, pin) => void window.phonecam?.connectUsb(serial, pin)}
           onConnectWifi={(host, port, pin) => void window.phonecam?.connectWifi(host, port, pin)}
           onSubmitPin={(pin) => void window.phonecam?.submitPin(pin)}
+          onCancelAuth={() => void window.phonecam?.disconnect()}
         />
       ) : (
         <main className="flex-1 flex min-h-0 overflow-hidden">

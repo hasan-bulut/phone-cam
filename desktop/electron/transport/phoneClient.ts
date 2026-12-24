@@ -34,9 +34,11 @@ export interface AudioPacketEvent {
 
 export class PhoneClient extends EventEmitter {
   private socket: net.Socket | null = null;
-  private rxBuffer: Buffer = Buffer.alloc(0);
+  private rxChunks: Buffer[] = [];
+  private rxTotalBytes = 0;
   private pingTimer: NodeJS.Timeout | null = null;
   private connected = false;
+  private handshakeReceived = false;
   private lastLatencyMs = 0;
   private lastRxTimeMs = 0;
 
@@ -46,7 +48,9 @@ export class PhoneClient extends EventEmitter {
     return new Promise((resolve, reject) => {
       const sock = new net.Socket();
       this.socket = sock;
-      this.rxBuffer = Buffer.alloc(0);
+      this.rxChunks = [];
+      this.rxTotalBytes = 0;
+      this.handshakeReceived = false;
 
       let settled = false;
 
@@ -100,8 +104,15 @@ export class PhoneClient extends EventEmitter {
     sock.on('close', () => {
       if (this.socket !== sock) return;
       const wasConnected = this.connected;
+      const hadHandshake = this.handshakeReceived;
       this.cleanupSocket();
       if (wasConnected) {
+        if (!hadHandshake) {
+          this.emit(
+            'error',
+            'Telefondaki PhoneCam uygulamasına ulaşılamadı. Uygulamanın telefonda açık olduğundan emin olun.'
+          );
+        }
         this.emit('disconnected');
       }
     });
@@ -117,15 +128,87 @@ export class PhoneClient extends EventEmitter {
     this.emit('connected');
   }
 
+  private peekHeader(): { type: number; flags: number; tsBig: bigint; payloadLen: number } {
+    if (this.rxChunks.length === 1 || this.rxChunks[0].length >= HEADER_SIZE) {
+      const first = this.rxChunks[0];
+      return {
+        type: first.readUInt8(0),
+        flags: first.readUInt8(1),
+        tsBig: first.readBigInt64BE(2),
+        payloadLen: first.readUInt32BE(10),
+      };
+    }
+    const hdr = Buffer.allocUnsafe(HEADER_SIZE);
+    let copied = 0;
+    for (const c of this.rxChunks) {
+      const take = Math.min(c.length, HEADER_SIZE - copied);
+      c.copy(hdr, copied, 0, take);
+      copied += take;
+      if (copied >= HEADER_SIZE) break;
+    }
+    return {
+      type: hdr.readUInt8(0),
+      flags: hdr.readUInt8(1),
+      tsBig: hdr.readBigInt64BE(2),
+      payloadLen: hdr.readUInt32BE(10),
+    };
+  }
+
+  private consumeBytes(count: number): Buffer {
+    if (count === 0) return Buffer.alloc(0);
+    if (this.rxChunks.length > 0 && this.rxChunks[0].length >= count) {
+      const first = this.rxChunks[0];
+      const out = Buffer.from(first.subarray(0, count));
+      if (first.length === count) {
+        this.rxChunks.shift();
+      } else {
+        this.rxChunks[0] = first.subarray(count);
+      }
+      this.rxTotalBytes -= count;
+      return out;
+    }
+
+    const out = Buffer.allocUnsafe(count);
+    let offset = 0;
+    while (offset < count && this.rxChunks.length > 0) {
+      const first = this.rxChunks[0];
+      const take = Math.min(first.length, count - offset);
+      first.copy(out, offset, 0, take);
+      offset += take;
+      if (take === first.length) {
+        this.rxChunks.shift();
+      } else {
+        this.rxChunks[0] = first.subarray(take);
+      }
+    }
+    this.rxTotalBytes -= count;
+    return out;
+  }
+
+  private skipBytes(count: number) {
+    let remaining = count;
+    while (remaining > 0 && this.rxChunks.length > 0) {
+      const first = this.rxChunks[0];
+      if (first.length <= remaining) {
+        remaining -= first.length;
+        this.rxChunks.shift();
+      } else {
+        this.rxChunks[0] = first.subarray(remaining);
+        remaining = 0;
+      }
+    }
+    this.rxTotalBytes -= count;
+  }
+
   private onRawData(chunk: Buffer) {
     this.lastRxTimeMs = Date.now();
-    this.rxBuffer = this.rxBuffer.length === 0 ? chunk : Buffer.concat([this.rxBuffer, chunk]);
+    if (chunk.length > 0) {
+      this.rxChunks.push(chunk);
+      this.rxTotalBytes += chunk.length;
+    }
 
-    while (this.rxBuffer.length >= HEADER_SIZE) {
-      const type = this.rxBuffer.readUInt8(0);
-      const flags = this.rxBuffer.readUInt8(1);
-      const tsBig = this.rxBuffer.readBigInt64BE(2);
-      const payloadLen = this.rxBuffer.readUInt32BE(10);
+    while (this.rxTotalBytes >= HEADER_SIZE) {
+      const { type, flags, tsBig, payloadLen } = this.peekHeader();
 
       if (payloadLen > MAX_PAYLOAD_BYTES) {
         this.emit('error', `Protocol framing error (invalid payload size ${payloadLen})`);
@@ -133,21 +216,12 @@ export class PhoneClient extends EventEmitter {
         return;
       }
 
-      if (this.rxBuffer.length < HEADER_SIZE + payloadLen) {
+      if (this.rxTotalBytes < HEADER_SIZE + payloadLen) {
         return;
       }
 
-      const payload = Buffer.from(this.rxBuffer.subarray(HEADER_SIZE, HEADER_SIZE + payloadLen));
-      const remaining = this.rxBuffer.length - (HEADER_SIZE + payloadLen);
-      if (remaining === 0) {
-        this.rxBuffer = Buffer.alloc(0);
-      } else {
-        const sliced = this.rxBuffer.subarray(HEADER_SIZE + payloadLen);
-        this.rxBuffer = sliced.buffer.byteLength > 256 * 1024 && remaining < sliced.buffer.byteLength / 2
-          ? Buffer.from(sliced)
-          : sliced;
-      }
-
+      this.skipBytes(HEADER_SIZE);
+      const payload = this.consumeBytes(payloadLen);
       const timestampUs = Number(tsBig);
       this.handlePacket(type, flags, timestampUs, payload);
     }
@@ -185,9 +259,11 @@ export class PhoneClient extends EventEmitter {
   private handleControlMessage(msg: Record<string, unknown>) {
     switch (msg.op) {
       case 'AUTH_REQUIRED':
+        this.handshakeReceived = true;
         this.emit('auth_required', msg.reason as string);
         break;
       case 'CAPABILITIES':
+        this.handshakeReceived = true;
         this.emit('capabilities', msg as unknown as DeviceCapabilities);
         break;
       case 'STATE_SYNC':
@@ -288,7 +364,9 @@ export class PhoneClient extends EventEmitter {
   private cleanupSocket() {
     this.stopPingLoop();
     this.connected = false;
-    this.rxBuffer = Buffer.alloc(0);
+    this.handshakeReceived = false;
+    this.rxChunks = [];
+    this.rxTotalBytes = 0;
     this.socket = null;
   }
 

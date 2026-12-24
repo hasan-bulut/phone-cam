@@ -159,7 +159,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             ) : (
               <BatteryMedium className="w-3.5 h-3.5 text-amber-300" />
             )}
-            <span>%{telemetry.batteryPercent}</span>
+            <span>{lang === 'tr' ? `%${telemetry.batteryPercent}` : `${telemetry.batteryPercent}%`}</span>
             {telemetry.batteryTempC > 0 && (
               <>
                 <span className="text-slate-600">·</span>
@@ -238,6 +238,7 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               onClick={onToggleRecord}
               disabled={!settings.videoEnabled && !recordingStatus.recording}
+              title={recordingStatus.recording ? t.stopRecord : t.record}
               className={`h-8 px-3 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition disabled:opacity-40 ${
                 recordingStatus.recording
                   ? 'bg-rose-600 hover:bg-rose-500 text-white animate-pulse font-mono'

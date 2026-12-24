@@ -29,6 +29,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.ln
 import kotlin.math.pow
@@ -193,7 +194,8 @@ class Camera2Controller(
 
         val openLatch = CountDownLatch(1)
         val openAborted = AtomicBoolean(false)
-        var openError: String? = null
+        val openErrorReported = AtomicBoolean(false)
+        val openError = AtomicReference<String?>(null)
 
         try {
             cameraManager.openCamera(
@@ -215,9 +217,9 @@ class Camera2Controller(
                             cameraDevice = null
                             captureSession = null
                         }
-                        openError = "Kamera bağlantısı kesildi"
+                        openError.set("Kamera bağlantısı kesildi")
                         openLatch.countDown()
-                        if (!openAborted.get()) {
+                        if (!openAborted.get() && openErrorReported.compareAndSet(false, true)) {
                             onError("CAMERA_DISCONNECTED", "Kamera bağlantısı kesildi.")
                         }
                     }
@@ -229,9 +231,9 @@ class Camera2Controller(
                             cameraDevice = null
                             captureSession = null
                         }
-                        openError = "Kamera açılış hatası ($error)"
+                        openError.set("Kamera açılış hatası ($error)")
                         openLatch.countDown()
-                        if (!openAborted.get()) {
+                        if (!openAborted.get() && openErrorReported.compareAndSet(false, true)) {
                             onError("CAMERA_OPEN_ERROR", "Kamera açılamadı (kod: $error)")
                         }
                     }
@@ -245,7 +247,9 @@ class Camera2Controller(
 
         if (!openLatch.await(4, TimeUnit.SECONDS) || cameraDevice == null) {
             openAborted.set(true)
-            onError("CAMERA_OPEN_TIMEOUT", openError ?: "Kamera açılışı zaman aşımına uğradı")
+            if (openErrorReported.compareAndSet(false, true)) {
+                onError("CAMERA_OPEN_TIMEOUT", openError.get() ?: "Kamera açılışı zaman aşımına uğradı")
+            }
             return false
         }
 
@@ -574,7 +578,7 @@ class Camera2Controller(
     ): Boolean {
         val sessionLatch = CountDownLatch(1)
         val sessionAborted = AtomicBoolean(false)
-        var configured = false
+        val configured = AtomicBoolean(false)
         isHighSpeedSession = highSpeed
         activeHighSpeedRange = hsRange
         activePhysicalCameraId = physicalCameraId
@@ -595,13 +599,13 @@ class Camera2Controller(
                     return
                 }
                 captureSession = session
-                configured = applySettingsLocked(activeSettings, forceSingleCapture = false)
+                configured.set(applySettingsLocked(activeSettings, forceSingleCapture = false))
                 sessionLatch.countDown()
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (sessionAborted.get()) return
-                configured = false
+                configured.set(false)
                 sessionLatch.countDown()
                 if (reportErrors) {
                     onError("SESSION_CONFIG_FAILED", "Seçilen çözünürlük/FPS için kamera oturumu başlatılamadı.")
@@ -659,7 +663,7 @@ class Camera2Controller(
         }
 
         sessionLatch.await(4, TimeUnit.SECONDS)
-        if (!configured) {
+        if (!configured.get()) {
             sessionAborted.set(true)
             try {
                 captureSession?.close()
@@ -671,7 +675,7 @@ class Camera2Controller(
             activePhysicalCameraId = null
             useMaxResolutionPixelMode = false
         }
-        return configured
+        return configured.get()
     }
 
     fun applyLiveSettings(newSettings: CameraSettings) {

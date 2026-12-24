@@ -42,33 +42,33 @@ static bool readExactHandle(HANDLE hIn, void* dst, size_t totalBytes) {
     return remaining == 0;
 }
 
-static std::string quoteWinArg(const std::string& s) {
-    if (s.empty()) return "\"\"";
+static std::wstring quoteWinArgW(const std::wstring& s) {
+    if (s.empty()) return L"\"\"";
     bool needQuotes = false;
-    for (char c : s) {
-        if (c == ' ' || c == '\t' || c == '"') {
+    for (wchar_t c : s) {
+        if (c == L' ' || c == L'\t' || c == L'"') {
             needQuotes = true;
             break;
         }
     }
     if (!needQuotes) return s;
-    std::string out = "\"";
+    std::wstring out = L"\"";
     size_t backslashes = 0;
-    for (char c : s) {
-        if (c == '\\') {
+    for (wchar_t c : s) {
+        if (c == L'\\') {
             ++backslashes;
-        } else if (c == '"') {
-            out.append(backslashes * 2 + 1, '\\');
-            out += '"';
+        } else if (c == L'"') {
+            out.append(backslashes * 2 + 1, L'\\');
+            out += L'"';
             backslashes = 0;
         } else {
-            out.append(backslashes, '\\');
+            out.append(backslashes, L'\\');
             out += c;
             backslashes = 0;
         }
     }
-    out.append(backslashes * 2, '\\');
-    out += "\"";
+    out.append(backslashes * 2, L'\\');
+    out += L"\"";
     return out;
 }
 
@@ -95,9 +95,9 @@ struct FfmpegChild {
 // Spawns FFmpeg directly with a native 8 MB Windows kernel pipe so uncompressed
 // YUY2 video (248–995 MB/s at 1080p60/4K60) never touches Node.js/Electron streams.
 static bool spawnFfmpegDecoder(
-    const std::string& ffmpegPath,
-    const std::string& codec,
-    const std::string& vf,
+    const std::wstring& ffmpegPath,
+    const std::wstring& codec,
+    const std::wstring& vf,
     FfmpegChild& out
 ) {
     SECURITY_ATTRIBUTES sa{};
@@ -129,42 +129,42 @@ static bool spawnFfmpegDecoder(
         SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
-    std::vector<std::string> args = {
+    std::vector<std::wstring> args = {
         ffmpegPath,
-        "-hide_banner",
-        "-loglevel", "error",
-        "-flags", "low_delay",
-        "-probesize", "262144",
-        "-analyzeduration", "0",
-        "-fpsprobesize", "0",
-        "-thread_type", "slice",
-        "-threads", "4",
-        "-f", (codec == "hevc" ? "hevc" : "h264"),
-        "-i", "pipe:0",
+        L"-hide_banner",
+        L"-loglevel", L"error",
+        L"-flags", L"low_delay",
+        L"-probesize", L"262144",
+        L"-analyzeduration", L"0",
+        L"-fpsprobesize", L"0",
+        L"-thread_type", L"slice",
+        L"-threads", L"4",
+        L"-f", (codec == L"hevc" ? L"hevc" : L"h264"),
+        L"-i", L"pipe:0",
     };
     if (!vf.empty()) {
-        args.push_back("-vf");
+        args.push_back(L"-vf");
         args.push_back(vf);
     }
-    args.push_back("-fps_mode");
-    args.push_back("passthrough");
-    args.push_back("-flush_packets");
-    args.push_back("1");
-    args.push_back("-f");
-    args.push_back("rawvideo");
-    args.push_back("-pix_fmt");
-    args.push_back("yuyv422");
-    args.push_back("pipe:1");
+    args.push_back(L"-fps_mode");
+    args.push_back(L"passthrough");
+    args.push_back(L"-flush_packets");
+    args.push_back(L"1");
+    args.push_back(L"-f");
+    args.push_back(L"rawvideo");
+    args.push_back(L"-pix_fmt");
+    args.push_back(L"yuyv422");
+    args.push_back(L"pipe:1");
 
-    std::string cmdLine;
+    std::wstring cmdLine;
     for (size_t i = 0; i < args.size(); ++i) {
-        if (i > 0) cmdLine += ' ';
-        cmdLine += quoteWinArg(args[i]);
+        if (i > 0) cmdLine += L' ';
+        cmdLine += quoteWinArgW(args[i]);
     }
-    std::vector<char> cmdBuf(cmdLine.begin(), cmdLine.end());
-    cmdBuf.push_back('\0');
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
 
-    STARTUPINFOA si{};
+    STARTUPINFOW si{};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
@@ -173,7 +173,7 @@ static bool spawnFfmpegDecoder(
     si.hStdError = hStdErr;
 
     PROCESS_INFORMATION pi{};
-    BOOL ok = CreateProcessA(
+    BOOL ok = CreateProcessW(
         nullptr,
         cmdBuf.data(),
         nullptr,
@@ -189,7 +189,7 @@ static bool spawnFfmpegDecoder(
     CloseHandle(hPipeWrite);
 
     if (!ok) {
-        std::fprintf(stderr, "Failed to launch FFmpeg (%s), err=%lu\n", ffmpegPath.c_str(), GetLastError());
+        std::fwprintf(stderr, L"Failed to launch FFmpeg (%ls), err=%lu\n", ffmpegPath.c_str(), GetLastError());
         CloseHandle(hPipeRead);
         if (hJob) CloseHandle(hJob);
         return false;
@@ -229,14 +229,19 @@ static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uin
 
     uint8_t* base = videoShm.ptr;
     auto* hdr = reinterpret_cast<PhoneCamVideoShmHeader*>(base);
+    const bool alreadyInit = (hdr->magic == PHONECAM_VIDEO_MAGIC);
+    const uint32_t myPid = GetCurrentProcessId();
+
+    // Claim ownership atomically before touching frame metadata so any exiting predecessor stops writing
+    hdr->reserved[0] = myPid;
     hdr->state = 0;
     MemoryBarrier();
 
-    const uint32_t myPid = GetCurrentProcessId();
-    hdr->reserved[0]       = myPid;
     hdr->magic             = PHONECAM_VIDEO_MAGIC;
-    hdr->writeSeq          = 0;
-    hdr->activeSlot        = 0;
+    if (!alreadyInit) {
+        hdr->writeSeq      = 0;
+        hdr->activeSlot    = 0;
+    }
     hdr->width             = width;
     hdr->height            = height;
     hdr->fps               = fps > 0 ? fps : 30;
@@ -255,12 +260,19 @@ static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uin
         if (!readExactHandle(hIn, frameBuf.data(), frameBytes)) {
             break;
         }
+        // Exit immediately without touching SHM if a newer vcam-bridge instance has taken ownership
+        MemoryBarrier();
+        if (hdr->reserved[0] != myPid) {
+            break;
+        }
         const uint32_t nextSeq  = hdr->writeSeq + 1;
         const uint32_t nextSlot = nextSeq % PHONECAM_VIDEO_SLOTS;
         std::memcpy(base + hdr->slotOffsets[nextSlot], frameBuf.data(), frameBytes);
 
         MemoryBarrier();
-        hdr->reserved[0]     = myPid;
+        if (hdr->reserved[0] != myPid) {
+            break;
+        }
         hdr->width           = width;
         hdr->height          = height;
         hdr->fps             = fps > 0 ? fps : 30;
@@ -273,6 +285,7 @@ static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uin
     }
 
     // Only clear state if a newer vcam-bridge instance has not already taken over SHM
+    MemoryBarrier();
     if (hdr->reserved[0] == myPid) {
         hdr->state = 0;
         MemoryBarrier();
@@ -395,39 +408,39 @@ static int manageMfVirtualCamera(bool removeCamera) {
     return rc;
 }
 
-int main(int argc, char** argv) {
+int wmain(int argc, wchar_t** argv) {
     _setmode(_fileno(stdin), _O_BINARY);
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
 
-    std::string mode = "video";
-    std::string ffmpegPath;
-    std::string codec = "h264";
-    std::string vf;
+    std::wstring mode = L"video";
+    std::wstring ffmpegPath;
+    std::wstring codec = L"h264";
+    std::wstring vf;
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t fps = 30;
 
     for (int i = 1; i < argc; ++i) {
-        std::string arg = argv[i];
-        if (arg == "--mode" && i + 1 < argc) mode = argv[++i];
-        else if (arg == "--register-mf-vcam") mode = "register-mf-vcam";
-        else if (arg == "--unregister-mf-vcam") mode = "unregister-mf-vcam";
-        else if (arg == "--ffmpeg" && i + 1 < argc) ffmpegPath = argv[++i];
-        else if (arg == "--codec" && i + 1 < argc) codec = argv[++i];
-        else if (arg == "--vf" && i + 1 < argc) vf = argv[++i];
-        else if (arg == "--width" && i + 1 < argc) width = static_cast<uint32_t>(std::atoi(argv[++i]));
-        else if (arg == "--height" && i + 1 < argc) height = static_cast<uint32_t>(std::atoi(argv[++i]));
-        else if (arg == "--fps" && i + 1 < argc) fps = static_cast<uint32_t>(std::atoi(argv[++i]));
+        std::wstring arg = argv[i];
+        if (arg == L"--mode" && i + 1 < argc) mode = argv[++i];
+        else if (arg == L"--register-mf-vcam") mode = L"register-mf-vcam";
+        else if (arg == L"--unregister-mf-vcam") mode = L"unregister-mf-vcam";
+        else if (arg == L"--ffmpeg" && i + 1 < argc) ffmpegPath = argv[++i];
+        else if (arg == L"--codec" && i + 1 < argc) codec = argv[++i];
+        else if (arg == L"--vf" && i + 1 < argc) vf = argv[++i];
+        else if (arg == L"--width" && i + 1 < argc) width = static_cast<uint32_t>(_wtoi(argv[++i]));
+        else if (arg == L"--height" && i + 1 < argc) height = static_cast<uint32_t>(_wtoi(argv[++i]));
+        else if (arg == L"--fps" && i + 1 < argc) fps = static_cast<uint32_t>(_wtoi(argv[++i]));
     }
 
-    if (mode == "register-mf-vcam") {
+    if (mode == L"register-mf-vcam") {
         return manageMfVirtualCamera(false);
     }
-    if (mode == "unregister-mf-vcam") {
+    if (mode == L"unregister-mf-vcam") {
         return manageMfVirtualCamera(true);
     }
-    if (mode != "video") {
-        std::fprintf(stderr, "Unsupported mode: %s\n", mode.c_str());
+    if (mode != L"video") {
+        std::fwprintf(stderr, L"Unsupported mode: %ls\n", mode.c_str());
         return 2;
     }
 

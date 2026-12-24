@@ -8,9 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.provider.Settings
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -126,6 +128,17 @@ class MainActivity : ComponentActivity() {
                         hasPermission = hasPerm,
                         uiState = uiState,
                         onRequestPermission = { checkAndRequestPermissions() },
+                        onOpenAppSettings = {
+                            startActivity(
+                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                    data = Uri.fromParts("package", packageName, null)
+                                }
+                            )
+                        },
+                        onStartServer = {
+                            startAndBindService()
+                            svc?.ensureServerStarted()
+                        },
                         onDisconnectClient = { svc?.disconnectClient() },
                         onRefreshIp = { svc?.refreshNetworkInfo() },
                         onTogglePin = { svc?.setPinEnabled(it) },
@@ -133,7 +146,10 @@ class MainActivity : ComponentActivity() {
                         onDimScreen = { svc?.setScreenDim(true) },
                         onStopService = {
                             if (isBound) {
-                                unbindService(connection)
+                                try {
+                                    unbindService(connection)
+                                } catch (_: Exception) {
+                                }
                                 isBound = false
                             }
                             val stop = Intent(this, PhoneCamService::class.java).apply {
@@ -198,7 +214,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isBound) {
-            unbindService(connection)
+            try {
+                unbindService(connection)
+            } catch (_: Exception) {
+            }
             isBound = false
         }
         super.onDestroy()
@@ -265,6 +284,8 @@ private fun PhoneCamScreen(
     hasPermission: Boolean,
     uiState: ServiceUiState,
     onRequestPermission: () -> Unit,
+    onOpenAppSettings: () -> Unit,
+    onStartServer: () -> Unit,
     onDisconnectClient: () -> Unit,
     onRefreshIp: () -> Unit,
     onTogglePin: (Boolean) -> Unit,
@@ -356,6 +377,21 @@ private fun PhoneCamScreen(
                                 maxLines = 1,
                                 softWrap = false,
                                 fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = onOpenAppSettings,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(42.dp),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, CardBorder)
+                        ) {
+                            Text(
+                                text = "Uygulama Ayarlarını Aç",
+                                maxLines = 1,
+                                softWrap = false,
+                                fontSize = 12.5.sp
                             )
                         }
                     }
@@ -697,57 +733,82 @@ private fun PhoneCamScreen(
             Spacer(Modifier.height(2.dp))
 
             // Bottom Actions (fixed height + single line labels — never distort or wrap!)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                OutlinedButton(
-                    onClick = onDimScreen,
+            if (!uiState.serverRunning) {
+                Button(
+                    onClick = onStartServer,
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentGreen, contentColor = BgDeep),
                     modifier = Modifier
-                        .weight(1f)
+                        .fillMaxWidth()
                         .height(46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, CardBorder),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                    shape = RoundedCornerShape(12.dp)
                 ) {
                     Icon(
-                        Icons.Default.DarkMode,
+                        Icons.Default.PlayArrow,
                         contentDescription = null,
-                        modifier = Modifier.size(17.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "Karart",
+                        text = "Servisi Başlat",
                         fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontWeight = FontWeight.Bold,
                         maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
+                        softWrap = false
                     )
                 }
-                Button(
-                    onClick = onStopService,
-                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(46.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(
-                        Icons.Default.PowerSettingsNew,
-                        contentDescription = null,
-                        modifier = Modifier.size(17.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Kapat",
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        softWrap = false,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    OutlinedButton(
+                        onClick = onDimScreen,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, CardBorder),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.DarkMode,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Karart",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Button(
+                        onClick = onStopService,
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFDC2626)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.PowerSettingsNew,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = "Kapat",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -785,6 +846,7 @@ private fun IconBadge(icon: ImageVector, tint: Color) {
 @Composable
 private fun StatusBadge(uiState: ServiceUiState) {
     val (bg, dot, label) = when {
+        !uiState.serverRunning -> Triple(Color(0xFF3B1219), AccentRed, "DURDU")
         uiState.streaming && uiState.settings.videoEnabled -> Triple(Color(0xFF064E3B), AccentGreen, "YAYINDA")
         uiState.streaming -> Triple(Color(0xFF422006), AccentAmber, "SES")
         uiState.clientConnected -> Triple(Color(0xFF0C4A6E), AccentBlue, "BAĞLI")

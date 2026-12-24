@@ -227,10 +227,12 @@ static void ConvertAndScaleYuy2(
 
     // Aspect-preserving letterbox/pillarbox fit
     double scale = std::min(static_cast<double>(dstW) / srcW, static_cast<double>(dstH) / srcH);
-    int fitW = std::max(2, static_cast<int>(srcW * scale) & ~1);
-    int fitH = std::max(2, static_cast<int>(srcH * scale) & ~1);
-    int offX = ((dstW - fitW) / 2) & ~1;
-    int offY = ((dstH - fitH) / 2) & ~1;
+    const int maxFitW = std::max(2, dstW & ~1);
+    const int maxFitH = std::max(2, dstH & ~1);
+    int fitW = std::min(maxFitW, std::max(2, static_cast<int>(srcW * scale) & ~1));
+    int fitH = std::min(maxFitH, std::max(2, static_cast<int>(srcH * scale) & ~1));
+    int offX = std::max(0, ((dstW - fitW) / 2) & ~1);
+    int offY = std::max(0, ((dstH - fitH) / 2) & ~1);
 
     if (dstFmt == VideoPixFmt::Yuy2) {
         const uint32_t blackPair = 0x80108010U;
@@ -523,7 +525,7 @@ public:
     // IPin
     HRESULT STDMETHODCALLTYPE Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) override {
         if (!pReceivePin) return E_POINTER;
-        std::lock_guard<std::mutex> lk(m_lock);
+        std::lock_guard<std::recursive_mutex> lk(m_lock);
         if (m_connected) return VFW_E_ALREADY_CONNECTED;
 
         if (pmt) {
@@ -587,7 +589,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE ConnectedTo(IPin** pPin) override {
         if (!pPin) return E_POINTER;
-        std::lock_guard<std::mutex> lk(m_lock);
+        std::lock_guard<std::recursive_mutex> lk(m_lock);
         if (!m_connected) { *pPin = nullptr; return VFW_E_NOT_CONNECTED; }
         m_connected->AddRef();
         *pPin = m_connected;
@@ -596,7 +598,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE ConnectionMediaType(AM_MEDIA_TYPE* pmt) override {
         if (!pmt) return E_POINTER;
-        std::lock_guard<std::mutex> lk(m_lock);
+        std::lock_guard<std::recursive_mutex> lk(m_lock);
         if (!m_connected) return VFW_E_NOT_CONNECTED;
         return CopyMediaTypeData(pmt, &m_mt);
     }
@@ -655,9 +657,9 @@ public:
     // IAMStreamConfig
     HRESULT STDMETHODCALLTYPE SetFormat(AM_MEDIA_TYPE* pmt) override {
         if (!pmt) return E_POINTER;
-        if (m_streaming || GetParentState() != State_Stopped) return VFW_E_WRONG_STATE;
         if (QueryAccept(pmt) != S_OK) return VFW_E_TYPE_NOT_ACCEPTED;
-        std::lock_guard<std::mutex> lk(m_lock);
+        std::lock_guard<std::recursive_mutex> lk(m_lock);
+        if (m_streaming || GetParentState() != State_Stopped) return VFW_E_WRONG_STATE;
         if (m_connected) {
             auto* vih = reinterpret_cast<const VIDEOINFOHEADER*>(pmt->pbFormat);
             const size_t needed = CalcVideoFrameBytes(
@@ -684,7 +686,7 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetFormat(AM_MEDIA_TYPE** ppmt) override {
         if (!ppmt) return E_POINTER;
-        std::lock_guard<std::mutex> lk(m_lock);
+        std::lock_guard<std::recursive_mutex> lk(m_lock);
         *ppmt = CreateMediaTypeCopy(&m_mt);
         return *ppmt ? S_OK : E_OUTOFMEMORY;
     }
@@ -755,7 +757,7 @@ public:
 
     // Streaming lifecycle
     void StartStreaming() {
-        std::lock_guard<std::mutex> lk(m_lock);
+        std::lock_guard<std::recursive_mutex> lk(m_lock);
         if (m_streaming || !m_connected || !m_memInput || !m_allocator) return;
         m_allocator->Commit();
         m_streaming = true;
@@ -763,13 +765,17 @@ public:
     }
 
     void StopStreaming() {
+        std::thread toJoin;
         {
-            std::lock_guard<std::mutex> lk(m_lock);
-            if (!m_streaming) return;
+            std::lock_guard<std::recursive_mutex> lk(m_lock);
+            if (!m_streaming && !m_thread.joinable()) return;
             m_streaming = false;
             if (m_allocator) m_allocator->Decommit();
+            if (m_thread.joinable()) {
+                toJoin = std::move(m_thread);
+            }
         }
-        if (m_thread.joinable()) m_thread.join();
+        if (toJoin.joinable()) toJoin.join();
     }
 
 private:
@@ -777,7 +783,7 @@ private:
     bool TryGetParentStreamTime(REFERENCE_TIME& outStreamTime) const;
 
     HRESULT DisconnectInternal() {
-        std::lock_guard<std::mutex> lk(m_lock);
+        std::lock_guard<std::recursive_mutex> lk(m_lock);
         if (!m_connected && !m_memInput && !m_allocator) return S_FALSE;
         if (m_allocator) { m_allocator->Release(); m_allocator = nullptr; }
         if (m_memInput)  { m_memInput->Release();  m_memInput = nullptr; }
@@ -862,7 +868,7 @@ private:
         bool topDownRgb24 = false;
         REFERENCE_TIME avgTime = 10000000LL / 30;
         {
-            std::lock_guard<std::mutex> lk(m_lock);
+            std::lock_guard<std::recursive_mutex> lk(m_lock);
             if (m_mt.pbFormat && m_mt.cbFormat >= sizeof(VIDEOINFOHEADER)) {
                 auto* vih = reinterpret_cast<VIDEOINFOHEADER*>(m_mt.pbFormat);
                 dstW = vih->bmiHeader.biWidth;
@@ -936,7 +942,7 @@ private:
                     const uint32_t capBytes = hdr->slotCapacityBytes;
                     const uint32_t slot = hdr->activeSlot % PHONECAM_VIDEO_SLOTS;
                     const uint32_t slotOffset = hdr->slotOffsets[slot];
-                    const uint64_t lastTick = hdr->lastFrameTickMs;
+                    const uint64_t lastTick = PhoneCamReadTickMs(&hdr->lastFrameTickMs);
                     const ULONGLONG nowMs = GetTickCount64();
                     const size_t frameBytes = static_cast<size_t>(srcW) * static_cast<size_t>(srcH) * 2ULL;
 
@@ -1016,7 +1022,7 @@ private:
     }
 
     PhoneCamVideoFilter* m_filter;
-    std::mutex m_lock;
+    std::recursive_mutex m_lock;
     AM_MEDIA_TYPE m_mt{};
     IPin* m_connected = nullptr;
     IMemInputPin* m_memInput = nullptr;

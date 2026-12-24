@@ -164,11 +164,13 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
   const availableFpsList = currentProfile?.fpsList?.length ? currentProfile.fpsList : [30];
   const availableCodecs = currentProfile?.codecs?.length ? currentProfile.codecs : capabilities.supportedCodecs;
 
-  const formatCameraFriendlyName = (cam: CameraCapability, idx: number): string => {
+  const formatPct = (pct: number) => (lang === 'tr' ? `%${pct}` : `${pct}%`);
+
+  const formatCameraFriendlyName = (cam: CameraCapability, idx: number, frontRank: number): string => {
     const raw = cam.label.toLowerCase();
     let base: string;
     if (cam.facing === 'front') {
-      base = idx > 0 && raw.includes('cam ') ? `${t.lensFrontMain} ${idx}` : t.lensFrontMain;
+      base = frontRank > 0 ? `${t.lensFrontMain} ${frontRank + 1}` : t.lensFrontMain;
     } else if (cam.facing === 'external') {
       base = t.lensExternal;
     } else if (raw.includes('ultra wide')) {
@@ -389,6 +391,10 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
             <Section title={t.lens} badge={`HAL: ${activeCamera.hardwareLevel}`}>
               <div className="grid grid-cols-1 gap-1.5">
                 {capabilities.cameras.map((cam, idx) => {
+                  const frontRank =
+                    cam.facing === 'front'
+                      ? capabilities.cameras.slice(0, idx).filter((c) => c.facing === 'front').length
+                      : 0;
                   const allFps = cam.videoProfiles.flatMap((p) => p.fpsList);
                   const maxFps = allFps.length ? Math.max(...allFps) : 30;
                   return (
@@ -401,7 +407,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                           : 'bg-[#182133] border-[#243047] text-slate-300 hover:border-slate-500'
                       }`}
                     >
-                      <span className="truncate">{formatCameraFriendlyName(cam, idx)}</span>
+                      <span className="truncate">{formatCameraFriendlyName(cam, idx, frontRank)}</span>
                       <span className="text-[11px] font-mono text-slate-400 ml-2 shrink-0">
                         {formatMaxResShort(cam.videoProfiles[0])} · {maxFps}fps
                       </span>
@@ -431,7 +437,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
             {/* Resolution + Full FPS List */}
             <Section title={t.resolution}>
               <select
-                value={`${settings.width}x${settings.height}`}
+                value={currentProfile ? `${currentProfile.width}x${currentProfile.height}` : `${settings.width}x${settings.height}`}
                 onChange={(e) => handleResolutionChange(e.target.value)}
                 className="w-full h-9 px-3 rounded-lg bg-[#182133] border border-[#243047] text-xs font-mono text-white focus:outline-none focus:border-sky-400"
               >
@@ -558,7 +564,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                     <div className="flex justify-between text-[11px] text-slate-400">
                       <span>{t.torchStrength}</span>
                       <span className="text-amber-300 font-mono font-semibold">
-                        {settings.torchStrength} / {activeCamera.flash.maxStrength} (%{torchPercent})
+                        {settings.torchStrength} / {activeCamera.flash.maxStrength} ({formatPct(torchPercent)})
                       </span>
                     </div>
 
@@ -654,7 +660,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                   </div>
                 )}
 
-                {settings.focusMode === 'auto' && (
+                {settings.focusMode === 'auto' && activeCamera.focus.autoSupported && (
                   <div className="space-y-2">
                     <button
                       onClick={() => onUpdateParams({ afLock: !settings.afLock })}
@@ -678,7 +684,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                     <div className="flex justify-between text-[11px] text-slate-400 mb-1">
                       <span>{t.manualFocus}</span>
                       <span className="text-sky-300 font-mono font-semibold">
-                        {settings.manualFocusDistance.toFixed(2)} D (%{focusPercent})
+                        {settings.manualFocusDistance.toFixed(2)} D ({formatPct(focusPercent)})
                       </span>
                     </div>
                     <input
@@ -1064,7 +1070,7 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                   <div>
                     <div className="flex justify-between text-[11px] text-slate-400 mb-1">
                       <span>{t.micVolume}</span>
-                      <span className="text-sky-300 font-mono font-semibold">%{Math.round(audioGain * 100)}</span>
+                      <span className="text-sky-300 font-mono font-semibold">{formatPct(Math.round(audioGain * 100))}</span>
                     </div>
                     <input
                       type="range"

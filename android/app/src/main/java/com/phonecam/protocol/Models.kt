@@ -288,36 +288,70 @@ data class CameraSettings(
     }
 
     fun merge(json: JSONObject): CameraSettings {
+        fun str(key: String, def: String): String =
+            if (json.has(key) && !json.isNull(key)) json.optString(key, def) else def
+
+        fun bool(key: String, def: Boolean): Boolean =
+            if (json.has(key) && !json.isNull(key)) {
+                try { json.getBoolean(key) } catch (_: Exception) { def }
+            } else def
+
+        fun intVal(key: String, def: Int): Int =
+            if (json.has(key) && !json.isNull(key)) {
+                try { json.getInt(key) } catch (_: Exception) { def }
+            } else def
+
+        fun longVal(key: String, def: Long): Long =
+            if (json.has(key) && !json.isNull(key)) {
+                try { json.getLong(key) } catch (_: Exception) { def }
+            } else def
+
+        fun floatVal(key: String, def: Float): Float =
+            if (json.has(key) && !json.isNull(key)) {
+                try {
+                    val v = json.getDouble(key).toFloat()
+                    if (v.isFinite()) v else def
+                } catch (_: Exception) { def }
+            } else def
+
+        val rawRot = intVal("rotation", rotation)
+        val normRot = (((rawRot % 360) + 360) % 360).let { r ->
+            when (r) {
+                0, 90, 180, 270 -> r
+                else -> ((r + 45) / 90 * 90) % 360
+            }
+        }
+
         return copy(
-            cameraId = if (json.has("cameraId")) json.getString("cameraId") else cameraId,
-            videoEnabled = if (json.has("videoEnabled")) json.getBoolean("videoEnabled") else videoEnabled,
-            width = if (json.has("width")) json.getInt("width") else width,
-            height = if (json.has("height")) json.getInt("height") else height,
-            fps = if (json.has("fps")) json.getInt("fps") else fps,
-            codec = if (json.has("codec")) json.getString("codec").lowercase() else codec,
-            bitrateMbps = if (json.has("bitrateMbps")) json.getDouble("bitrateMbps").toFloat().coerceIn(1f, 160f) else bitrateMbps,
-            audioEnabled = if (json.has("audioEnabled")) json.getBoolean("audioEnabled") else audioEnabled,
-            audioSource = if (json.has("audioSource")) json.getString("audioSource") else audioSource,
-            audioChannels = if (json.has("audioChannels")) json.getInt("audioChannels").coerceIn(1, 2) else audioChannels,
-            zoom = if (json.has("zoom")) json.getDouble("zoom").toFloat() else zoom,
-            focusMode = if (json.has("focusMode")) json.getString("focusMode") else focusMode,
-            manualFocusDistance = if (json.has("manualFocusDistance")) json.getDouble("manualFocusDistance").toFloat() else manualFocusDistance,
-            afLock = if (json.has("afLock")) json.getBoolean("afLock") else afLock,
-            exposureMode = if (json.has("exposureMode")) json.getString("exposureMode") else exposureMode,
-            evCompensation = if (json.has("evCompensation")) json.getInt("evCompensation") else evCompensation,
-            aeLock = if (json.has("aeLock")) json.getBoolean("aeLock") else aeLock,
-            iso = if (json.has("iso")) json.getInt("iso") else iso,
-            exposureTimeNs = if (json.has("exposureTimeNs")) json.getLong("exposureTimeNs") else exposureTimeNs,
-            awbMode = if (json.has("awbMode")) json.getString("awbMode") else awbMode,
-            awbLock = if (json.has("awbLock")) json.getBoolean("awbLock") else awbLock,
-            kelvin = if (json.has("kelvin")) json.getInt("kelvin").coerceIn(2000, 10000) else kelvin,
-            aperture = if (json.has("aperture")) json.getDouble("aperture").toFloat().coerceAtLeast(0f) else aperture,
-            stabilizationEnabled = if (json.has("stabilizationEnabled")) json.getBoolean("stabilizationEnabled") else stabilizationEnabled,
-            torchEnabled = if (json.has("torchEnabled")) json.getBoolean("torchEnabled") else torchEnabled,
-            torchStrength = if (json.has("torchStrength")) json.getInt("torchStrength").coerceAtLeast(1) else torchStrength,
-            rotation = if (json.has("rotation")) json.getInt("rotation") else rotation,
-            mirrorH = if (json.has("mirrorH")) json.getBoolean("mirrorH") else mirrorH,
-            screenDim = if (json.has("screenDim")) json.getBoolean("screenDim") else screenDim
+            cameraId = str("cameraId", cameraId),
+            videoEnabled = bool("videoEnabled", videoEnabled),
+            width = intVal("width", width).coerceIn(160, 8192),
+            height = intVal("height", height).coerceIn(120, 4320),
+            fps = intVal("fps", fps).coerceIn(1, 240),
+            codec = str("codec", codec).lowercase(),
+            bitrateMbps = floatVal("bitrateMbps", bitrateMbps).coerceIn(1f, 160f),
+            audioEnabled = bool("audioEnabled", audioEnabled),
+            audioSource = str("audioSource", audioSource),
+            audioChannels = intVal("audioChannels", audioChannels).coerceIn(1, 2),
+            zoom = floatVal("zoom", zoom).coerceIn(0.1f, 100f),
+            focusMode = str("focusMode", focusMode),
+            manualFocusDistance = floatVal("manualFocusDistance", manualFocusDistance).coerceAtLeast(0f),
+            afLock = bool("afLock", afLock),
+            exposureMode = str("exposureMode", exposureMode),
+            evCompensation = intVal("evCompensation", evCompensation),
+            aeLock = bool("aeLock", aeLock),
+            iso = intVal("iso", iso).coerceAtLeast(1),
+            exposureTimeNs = longVal("exposureTimeNs", exposureTimeNs).coerceAtLeast(1_000L),
+            awbMode = str("awbMode", awbMode),
+            awbLock = bool("awbLock", awbLock),
+            kelvin = intVal("kelvin", kelvin).coerceIn(2000, 10000),
+            aperture = floatVal("aperture", aperture).coerceAtLeast(0f),
+            stabilizationEnabled = bool("stabilizationEnabled", stabilizationEnabled),
+            torchEnabled = bool("torchEnabled", torchEnabled),
+            torchStrength = intVal("torchStrength", torchStrength).coerceAtLeast(1),
+            rotation = normRot,
+            mirrorH = bool("mirrorH", mirrorH),
+            screenDim = bool("screenDim", screenDim)
         )
     }
 

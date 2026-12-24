@@ -27,7 +27,7 @@ export function useAudioPlayer() {
         .filter((d) => d.kind === 'audiooutput')
         .map((d, idx) => ({
           deviceId: d.deviceId,
-          label: d.label || (d.deviceId === 'default' ? 'Varsayılan Hoparlör' : `Hoparlör ${idx + 1}`),
+          label: d.label || (d.deviceId === 'default' ? 'Default Output' : `Audio Output ${idx + 1}`),
         }));
       setOutputDevices(outs);
     } catch {
@@ -133,7 +133,12 @@ export function useAudioPlayer() {
     src.connect(gainNodeRef.current!);
 
     const now = ctx.currentTime;
-    if (nextPlayTimeRef.current < now || nextPlayTimeRef.current > now + 0.25) {
+    // If phone clock drifts ahead of PC audio clock (>140ms queued), drop one 20ms packet cleanly
+    // instead of rewinding nextPlayTime on top of still-playing audio buffers (which causes overlap pops).
+    if (nextPlayTimeRef.current > now + 0.14) {
+      return;
+    }
+    if (nextPlayTimeRef.current < now) {
       nextPlayTimeRef.current = now + 0.025;
     }
     src.start(nextPlayTimeRef.current);

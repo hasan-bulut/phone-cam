@@ -42,11 +42,14 @@ import kotlinx.coroutines.flow.update
 import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
-import kotlin.random.Random
 
 data class ServiceUiState(
     val serverRunning: Boolean = false,
@@ -103,6 +106,8 @@ class PhoneCamService : Service(), StreamServerListener {
     @Volatile
     private var authenticated = false
 
+    private val secureRandom = SecureRandom()
+    private val failedPinAttempts = AtomicInteger(0)
     private val sessionGen = AtomicLong(0L)
     private val controlExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "PhoneCam-ControlExec").apply { isDaemon = true }
@@ -256,9 +261,28 @@ class PhoneCamService : Service(), StreamServerListener {
         _uiState.update { it.copy(wifiIp = ip) }
     }
 
+    private fun generateSecurePin(): String {
+        return String.format(Locale.US, "%06d", secureRandom.nextInt(1_000_000))
+    }
+
+    override fun isPinProtectionActive(): Boolean {
+        val st = _uiState.value
+        return st.pinEnabled && st.pinCode.isNotEmpty()
+    }
+
+    override fun verifyPin(pin: String): Boolean {
+        val st = _uiState.value
+        if (!st.pinEnabled) return true
+        if (st.pinCode.isEmpty() || pin.isEmpty()) return false
+        return MessageDigest.isEqual(
+            pin.toByteArray(StandardCharsets.UTF_8),
+            st.pinCode.toByteArray(StandardCharsets.UTF_8)
+        )
+    }
+
     fun setPinEnabled(enabled: Boolean) {
         val code = if (enabled) {
-            _uiState.value.pinCode.ifEmpty { String.format(Locale.US, "%06d", Random.nextInt(0, 1_000_000)) }
+            _uiState.value.pinCode.ifEmpty { generateSecurePin() }
         } else ""
 
         _uiState.update { it.copy(pinEnabled = enabled, pinCode = code) }
@@ -269,7 +293,7 @@ class PhoneCamService : Service(), StreamServerListener {
     }
 
     fun regeneratePin() {
-        val code = String.format(Locale.US, "%06d", Random.nextInt(0, 1_000_000))
+        val code = generateSecurePin()
         _uiState.update { it.copy(pinEnabled = true, pinCode = code) }
         val caps = _uiState.value.capabilities
         if (_uiState.value.serverRunning && caps != null) {
@@ -293,6 +317,7 @@ class PhoneCamService : Service(), StreamServerListener {
 
     override fun onClientConnected(remoteAddress: String) {
         sessionGen.incrementAndGet()
+        failedPinAttempts.set(0)
         authenticated = false
         // Always stop any leftover stream from a superseded TCP session before greeting the new client
         stopStreamingInternal()
@@ -394,15 +419,32 @@ class PhoneCamService : Service(), StreamServerListener {
         val state = _uiState.value
         if (!authenticated && state.pinEnabled) {
             val providedPin = json.optString("pin", "")
-            if (providedPin != state.pinCode) {
+            if (!verifyPin(providedPin)) {
                 authenticated = false
+                if (providedPin.isNotEmpty()) {
+                    val attempts = failedPinAttempts.incrementAndGet()
+                    try {
+                        Thread.sleep(500L)
+                    } catch (_: InterruptedException) {
+                    }
+                    writer.writeControl(JSONObject().apply {
+                        put("op", "AUTH_REQUIRED")
+                        put("reason", "PIN_INVALID")
+                    })
+                    if (attempts >= 5) {
+                        Log.w(TAG, "Disconnecting client after $attempts failed PIN attempts")
+                        streamServer?.disconnectClient()
+                    }
+                    return
+                }
                 writer.writeControl(JSONObject().apply {
                     put("op", "AUTH_REQUIRED")
-                    put("reason", if (providedPin.isEmpty()) "PIN_REQUIRED" else "PIN_INVALID")
+                    put("reason", "PIN_REQUIRED")
                 })
                 return
             }
         }
+        failedPinAttempts.set(0)
         authenticated = true
         val caps = getOrScanCapabilities()
         writer.writeControl(caps.toCapabilitiesMessage(_uiState.value.settings))
@@ -553,6 +595,27 @@ class PhoneCamService : Service(), StreamServerListener {
                 },
                 onError = { msg ->
                     sendError("ENCODER_ERROR", msg)
+                    _uiState.update { it.copy(lastError = msg) }
+                    val gen = sessionGen.get()
+                    controlExecutor.execute {
+                        if (sessionGen.get() != gen) return@execute
+                        synchronized(streamLock) {
+                            if (videoEncoder != null) {
+                                stopVideoLocked()
+                                val nowStreaming = audioStreamer != null
+                                if (!nowStreaming) releaseWakeLock()
+                                _uiState.update {
+                                    it.copy(
+                                        streaming = nowStreaming,
+                                        actualFps = 0f,
+                                        bitrateMbps = 0f
+                                    )
+                                }
+                                updateStreamNotification(_uiState.value.settings, nowStreaming)
+                                sendStateSync()
+                            }
+                        }
+                    }
                 }
             )
             val encSurface = enc.start()
@@ -744,8 +807,25 @@ class PhoneCamService : Service(), StreamServerListener {
     private fun startTelemetryLoop() {
         telemetryJob?.cancel()
         telemetryJob = scope.launch {
+            var tickCount = 0
             while (isActive) {
                 delay(1000)
+                tickCount++
+                if (tickCount % 5 == 0) {
+                    val latestIp = detectLocalIpv4()
+                    val prevIp = _uiState.value.wifiIp
+                    if (latestIp != prevIp) {
+                        _uiState.update { it.copy(wifiIp = latestIp) }
+                        val caps = _uiState.value.capabilities
+                        if (_uiState.value.serverRunning && caps != null && latestIp != "0.0.0.0") {
+                            nsdAdvertiser.start(
+                                port = StreamServer.DEFAULT_PORT,
+                                displayName = caps.device.displayName,
+                                pinRequired = _uiState.value.pinEnabled
+                            )
+                        }
+                    }
+                }
                 val (batteryPct, charging, tempC) = readBatteryInfo()
                 val (frames, bytes, dropped) = videoEncoder?.consumeTelemetry() ?: Triple(0, 0L, 0)
                 val fps = frames.toFloat()
@@ -791,6 +871,7 @@ class PhoneCamService : Service(), StreamServerListener {
     }
 
     private fun sendStateSync() {
+        if (!authenticated) return
         val state = _uiState.value
         streamServer?.sendControl(JSONObject().apply {
             put("op", "STATE_SYNC")
@@ -800,6 +881,7 @@ class PhoneCamService : Service(), StreamServerListener {
     }
 
     private fun sendError(code: String, message: String) {
+        if (!authenticated) return
         streamServer?.sendControl(JSONObject().apply {
             put("op", "ERROR")
             put("code", code)
@@ -807,25 +889,42 @@ class PhoneCamService : Service(), StreamServerListener {
         })
     }
 
+    private fun isPrivateLanIpv4(addr: Inet4Address): Boolean {
+        val b = addr.address
+        if (b.size != 4) return false
+        val b0 = b[0].toInt() and 0xFF
+        val b1 = b[1].toInt() and 0xFF
+        return b0 == 10 ||
+            (b0 == 172 && b1 in 16..31) ||
+            (b0 == 192 && b1 == 168)
+    }
+
     private fun detectLocalIpv4(): String {
         try {
             val interfaces = NetworkInterface.getNetworkInterfaces() ?: return "0.0.0.0"
-            var fallback: String? = null
+            var privateFallback: String? = null
             for (ni in interfaces) {
-                if (!ni.isUp || ni.isLoopback) continue
+                if (!ni.isUp || ni.isLoopback || ni.isVirtual) continue
+                val name = ni.name.lowercase(Locale.US)
+                // Skip cellular data, VPN tunnels, and dummy interfaces
+                if (name.startsWith("rmnet") || name.startsWith("ccmni") || name.startsWith("pdp") ||
+                    name.startsWith("wwan") || name.startsWith("tun") || name.startsWith("tap") ||
+                    name.startsWith("ppp") || name.startsWith("dummy")
+                ) continue
+
                 for (addr in ni.inetAddresses) {
-                    if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val host = addr.hostAddress ?: continue
-                        if (ni.name.startsWith("wlan", ignoreCase = true) ||
-                            ni.name.startsWith("eth", ignoreCase = true)
-                        ) {
+                        if (name.startsWith("wlan") || name.startsWith("ap") || name.startsWith("eth")) {
                             return host
                         }
-                        if (fallback == null) fallback = host
+                        if (privateFallback == null && isPrivateLanIpv4(addr)) {
+                            privateFallback = host
+                        }
                     }
                 }
             }
-            return fallback ?: "0.0.0.0"
+            return privateFallback ?: "0.0.0.0"
         } catch (_: Exception) {
             return "0.0.0.0"
         }

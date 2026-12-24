@@ -20,6 +20,8 @@ interface StreamServerListener {
     fun onClientDisconnected()
     fun onControlMessage(json: JSONObject, writer: PacketWriter)
     fun onServerError(message: String)
+    fun isPinProtectionActive(): Boolean = false
+    fun verifyPin(pin: String): Boolean = true
 }
 
 class StreamServer(
@@ -30,6 +32,7 @@ class StreamServer(
         private const val TAG = "StreamServer"
         const val DEFAULT_PORT = 9876
         private const val CLIENT_READ_TIMEOUT_MS = 8_500
+        private const val MAX_PREAUTH_PIN_ATTEMPTS = 5
     }
 
     private class ClientSession(
@@ -101,19 +104,81 @@ class StreamServer(
         }
 
         val session = ClientSession(socket, writer, remote)
-        val previous: ClientSession?
-        synchronized(sessionLock) {
-            previous = activeSession
-            activeSession = session
+        val mustPreAuth = synchronized(sessionLock) {
+            activeSession != null && listener.isPinProtectionActive()
         }
 
-        if (previous != null) {
-            previous.disconnectNotified.set(true)
-            closeSocketQuietly(previous.socket)
+        if (mustPreAuth) {
+            // Do not hijack an existing PIN-protected session until the incoming socket proves it knows the PIN
+            Log.i(TAG, "Holding incoming connection ($remote) for PIN pre-auth while active session runs")
+            Thread({
+                var promoted = false
+                try {
+                    val reader = PacketReader(socket.getInputStream())
+                    var failedAttempts = 0
+                    while (!socket.isClosed && running.get()) {
+                        val packet = reader.readPacket()
+                        when (packet.type) {
+                            PacketType.PING -> writer.writePong(packet.timestampUs)
+                            PacketType.BYE -> break
+                            PacketType.CONTROL -> {
+                                val text = String(packet.payload, StandardCharsets.UTF_8)
+                                val json = try {
+                                    JSONObject(text)
+                                } catch (_: JSONException) {
+                                    continue
+                                }
+                                val op = json.optString("op")
+                                if (op == "DISCONNECT") break
+                                if (op == "HELLO") {
+                                    val pin = json.optString("pin", "")
+                                    if (!listener.isPinProtectionActive() || listener.verifyPin(pin)) {
+                                        promoteSession(session)
+                                        promoted = true
+                                        listener.onControlMessage(json, writer)
+                                        break
+                                    } else {
+                                        if (pin.isNotEmpty()) {
+                                            failedAttempts++
+                                            try { Thread.sleep(500L) } catch (_: InterruptedException) { break }
+                                        }
+                                        writer.writeControl(JSONObject().apply {
+                                            put("op", "AUTH_REQUIRED")
+                                            put("reason", if (pin.isEmpty()) "PIN_REQUIRED" else "PIN_INVALID")
+                                        })
+                                        if (failedAttempts >= MAX_PREAUTH_PIN_ATTEMPTS) {
+                                            Log.w(TAG, "Closing pre-auth socket ($remote) after too many invalid PIN attempts")
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+                            else -> Unit
+                        }
+                    }
+
+                    if (promoted) {
+                        while (!socket.isClosed && activeSession === session) {
+                            val packet = reader.readPacket()
+                            if (!dispatchIncomingPacket(packet, writer, remote)) {
+                                break
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.i(TAG, "Client disconnected ($remote): ${e.message}")
+                } finally {
+                    if (promoted) {
+                        terminateSession(session, sendBye = false)
+                    } else {
+                        closeSocketQuietly(socket)
+                    }
+                }
+            }, "PhoneCam-PreAuthReader").start()
+            return
         }
 
-        Log.i(TAG, "Client connected: $remote")
-        listener.onClientConnected(remote)
+        promoteSession(session)
 
         Thread({
             try {
@@ -130,6 +195,22 @@ class StreamServer(
                 terminateSession(session, sendBye = false)
             }
         }, "PhoneCam-ClientReader").start()
+    }
+
+    private fun promoteSession(session: ClientSession) {
+        val previous: ClientSession?
+        synchronized(sessionLock) {
+            previous = activeSession
+            activeSession = session
+        }
+
+        if (previous != null) {
+            previous.disconnectNotified.set(true)
+            closeSocketQuietly(previous.socket)
+        }
+
+        Log.i(TAG, "Client connected: ${session.remoteAddress}")
+        listener.onClientConnected(session.remoteAddress)
     }
 
     private fun Socket.hostStringOrAddress(): String {

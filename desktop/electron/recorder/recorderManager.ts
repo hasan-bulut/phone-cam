@@ -102,7 +102,11 @@ export class RecorderManager extends EventEmitter {
 
       proc.on('error', (err) => {
         if (this.ffmpegProc === proc) {
-          this.status.error = `FFmpeg başlatılamadı: ${err.message}`;
+          const code = (err as NodeJS.ErrnoException).code;
+          this.status.error =
+            code === 'ENOENT'
+              ? 'FFmpeg bulunamadı. MP4 kayıt için ffmpeg.exe dosyasını PATH veya bin/ klasörüne ekleyin.'
+              : `FFmpeg başlatılamadı: ${err.message}`;
           this.cleanupState(this.status.error);
         }
       });

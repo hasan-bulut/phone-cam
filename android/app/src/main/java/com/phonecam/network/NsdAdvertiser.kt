@@ -19,15 +19,21 @@ class NsdAdvertiser(context: Context) {
     private var activeListener: NsdManager.RegistrationListener? = null
     private var state = State.IDLE
     private var pendingStart: PendingConfig? = null
+    private var stopRequested = false
 
     private enum class State { IDLE, REGISTERING, REGISTERED, UNREGISTERING }
 
     fun start(port: Int, displayName: String, pinRequired: Boolean) {
         synchronized(lock) {
             val cfg = PendingConfig(port, displayName, pinRequired)
+            stopRequested = false
             when (state) {
                 State.IDLE -> registerLocked(cfg)
-                State.REGISTERING, State.REGISTERED -> {
+                State.REGISTERING -> {
+                    // Wait for onServiceRegistered before unregistering to avoid NsdManager IllegalArgumentException
+                    pendingStart = cfg
+                }
+                State.REGISTERED -> {
                     pendingStart = cfg
                     unregisterLocked()
                 }
@@ -41,8 +47,17 @@ class NsdAdvertiser(context: Context) {
     fun stop() {
         synchronized(lock) {
             pendingStart = null
-            if (state == State.REGISTERING || state == State.REGISTERED) {
-                unregisterLocked()
+            when (state) {
+                State.REGISTERED -> {
+                    stopRequested = false
+                    unregisterLocked()
+                }
+                State.REGISTERING -> {
+                    stopRequested = true
+                }
+                else -> {
+                    stopRequested = false
+                }
             }
         }
     }
@@ -64,7 +79,8 @@ class NsdAdvertiser(context: Context) {
                     if (activeListener !== this) return
                     state = State.REGISTERED
                     Log.i(TAG, "NSD service registered: ${serviceInfo.serviceName} on port ${cfg.port}")
-                    if (pendingStart != null) {
+                    if (pendingStart != null || stopRequested) {
+                        stopRequested = false
                         unregisterLocked()
                     }
                 }
@@ -75,6 +91,7 @@ class NsdAdvertiser(context: Context) {
                     if (activeListener !== this) return
                     activeListener = null
                     state = State.IDLE
+                    stopRequested = false
                     Log.w(TAG, "NSD registration failed: $errorCode")
                     val next = pendingStart
                     pendingStart = null

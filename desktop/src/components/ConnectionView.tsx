@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -23,6 +23,7 @@ interface ConnectionViewProps {
   onConnectUsb: (serial: string, pin?: string) => void;
   onConnectWifi: (host: string, port: number, pin?: string) => void;
   onSubmitPin: (pin: string) => void;
+  onCancelAuth: () => void;
 }
 
 export const ConnectionView: React.FC<ConnectionViewProps> = ({
@@ -36,11 +37,18 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   onConnectUsb,
   onConnectWifi,
   onSubmitPin,
+  onCancelAuth,
 }) => {
   const t = translations[lang];
   const [manualHost, setManualHost] = useState('');
   const [manualPin, setManualPin] = useState('');
   const [authPin, setAuthPin] = useState('');
+
+  useEffect(() => {
+    if (connection.state !== 'auth_required') {
+      setAuthPin('');
+    }
+  }, [connection.state]);
 
   const usbDevices = devices.filter((d) => d.transport === 'usb');
   const wifiDevices = devices.filter((d) => d.transport === 'wifi');
@@ -105,6 +113,13 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
                 className="h-9 px-4 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-bold"
               >
                 {t.pinSubmit}
+              </button>
+              <button
+                type="button"
+                onClick={onCancelAuth}
+                className="h-9 px-3 rounded-lg bg-[#182133] hover:bg-[#22304a] border border-[#243047] text-slate-300 text-xs font-semibold"
+              >
+                {t.cancel}
               </button>
             </form>
           </div>

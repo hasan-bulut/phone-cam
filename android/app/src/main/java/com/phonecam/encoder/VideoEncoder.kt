@@ -37,6 +37,8 @@ class VideoEncoder(
     private val running = AtomicBoolean(false)
     private var drainThread: Thread? = null
     private var currentBitrateBps: Int = (bitrateMbps * 1_000_000f).toInt().coerceIn(500_000, 160_000_000)
+    private var minBitrateBps: Int = 500_000
+    private var maxBitrateBps: Int = 160_000_000
 
     @Volatile
     private var cachedConfig: ByteArray? = null
@@ -150,7 +152,9 @@ class VideoEncoder(
             val br = if (bestCaps != null) {
                 val minBr = bestCaps.bitrateRange.lower.coerceAtLeast(500_000)
                 val maxBr = bestCaps.bitrateRange.upper.coerceAtLeast(minBr)
-                currentBitrateBps.coerceIn(minBr, maxBr)
+                minBitrateBps = minBr
+                maxBitrateBps = maxBr.coerceAtMost(160_000_000)
+                currentBitrateBps.coerceIn(minBitrateBps, maxBitrateBps)
             } else {
                 currentBitrateBps
             }
@@ -170,7 +174,7 @@ class VideoEncoder(
     }
 
     fun updateBitrate(bitrateMbps: Float) {
-        val bps = (bitrateMbps * 1_000_000f).toInt().coerceIn(500_000, 160_000_000)
+        val bps = (bitrateMbps * 1_000_000f).toInt().coerceIn(minBitrateBps, maxBitrateBps)
         if (bps == currentBitrateBps) return
         currentBitrateBps = bps
         try {
@@ -312,7 +316,7 @@ class VideoEncoder(
                     encoder.releaseOutputBuffer(outIndex, false)
                 }
             } catch (e: IllegalStateException) {
-                if (running.get()) {
+                if (running.compareAndSet(true, false)) {
                     Log.e(TAG, "Encoder illegal state: ${e.message}")
                     onError("Video encoder stopped unexpectedly: ${e.message}")
                 }

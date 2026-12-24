@@ -31,6 +31,7 @@ export function useVideoDecoder(
   const configuringRef = useRef(false);
   const configEpochRef = useRef(0);
   const failedHardwareRef = useRef(false);
+  const decoderUnsupportedRef = useRef(false);
   const activeHardwareRef = useRef(false);
   const pendingKeyRef = useRef<PendingPacket | null>(null);
   const transformRef = useRef(transform);
@@ -177,6 +178,16 @@ export function useVideoDecoder(
 
     if (epoch !== configEpochRef.current) return;
     if (!chosenConfig) {
+      if (failedHardwareRef.current) {
+        configuringRef.current = false;
+        decoderUnsupportedRef.current = true;
+        setDecoderError(
+          codecKind === 'hevc'
+            ? 'HEVC (H.265) preview is unsupported on this GPU/OS. Switch to H.264 or use Virtual Camera / MP4 Record.'
+            : `Video codec ${codecKind.toUpperCase()} is not supported by WebCodecs on this PC.`
+        );
+        return;
+      }
       chosenConfig = { codec: codecString, optimizeForLatency: true };
     }
 
@@ -184,11 +195,19 @@ export function useVideoDecoder(
       const dec = new VideoDecoder({
         output: (frame) => drawFrame(frame),
         error: (err) => {
-          setDecoderError(err.message);
           waitingKeyRef.current = true;
-          if (activeHardwareRef.current) {
+          if (activeHardwareRef.current && !failedHardwareRef.current) {
             // Fall back to software decoding on next keyframe if HW decoder rejected the stream (e.g. 8K HEVC)
             failedHardwareRef.current = true;
+            setDecoderError(err.message);
+          } else {
+            // Both HW and SW failed for this stream config — stop retry loop until codec/resolution changes
+            decoderUnsupportedRef.current = true;
+            setDecoderError(
+              codecKind === 'hevc'
+                ? `HEVC preview failed (${err.message}). Try H.264 for live preview.`
+                : err.message
+            );
           }
           // Once VideoDecoder hits an error its state becomes 'closed'; force clean recreate on next keyframe
           if (decoderRef.current === dec) {
@@ -238,7 +257,9 @@ export function useVideoDecoder(
       if (needsReconfigure) {
         if (configChanged) {
           failedHardwareRef.current = false;
+          decoderUnsupportedRef.current = false;
         }
+        if (decoderUnsupportedRef.current) return;
         pendingKeyRef.current = null;
         void configureDecoder(codecKind, configNalRef.current);
       }
@@ -246,7 +267,10 @@ export function useVideoDecoder(
     } else if (configCodecRef.current && configCodecRef.current !== codecKind) {
       configNalRef.current = null;
       configCodecRef.current = null;
+      decoderUnsupportedRef.current = false;
     }
+
+    if (decoderUnsupportedRef.current) return;
 
     if (configuringRef.current) {
       // Buffer latest keyframe until async configure completes so stream starts on frame #1
@@ -278,6 +302,7 @@ export function useVideoDecoder(
   const resetDecoder = useCallback(() => {
     configEpochRef.current++;
     failedHardwareRef.current = false;
+    decoderUnsupportedRef.current = false;
     activeHardwareRef.current = false;
     configuringRef.current = false;
     pendingKeyRef.current = null;

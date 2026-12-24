@@ -46,6 +46,28 @@ struct PhoneCamVideoShmHeader {
 static_assert(sizeof(PhoneCamVideoShmHeader) == 72, "PhoneCamVideoShmHeader x86/x64 ABI mismatch");
 static_assert(sizeof(PhoneCamVideoShmHeader) <= PHONECAM_VIDEO_HEADER_ALIGNED, "Header exceeds aligned size");
 
+// Tear-free 64-bit tick reader safe on PAGE_READONLY mappings in both 32-bit and 64-bit DLLs
+inline uint64_t PhoneCamReadTickMs(const volatile uint64_t* tickPtr) {
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_ARM64)
+    return *tickPtr;
+#else
+    const volatile uint32_t* words = reinterpret_cast<const volatile uint32_t*>(tickPtr);
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const uint32_t hi1 = words[1];
+        MemoryBarrier();
+        const uint32_t lo = words[0];
+        MemoryBarrier();
+        const uint32_t hi2 = words[1];
+        if (hi1 == hi2) {
+            return (static_cast<uint64_t>(hi1) << 32) | static_cast<uint64_t>(lo);
+        }
+    }
+    const uint32_t lo = words[0];
+    const uint32_t hi = words[1];
+    return (static_cast<uint64_t>(hi) << 32) | static_cast<uint64_t>(lo);
+#endif
+}
+
 #ifdef _WIN32
 struct PhoneCamMappedShm {
     HANDLE hFile = INVALID_HANDLE_VALUE;

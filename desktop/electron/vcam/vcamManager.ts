@@ -110,7 +110,10 @@ export class VirtualCamManager extends EventEmitter {
     const cam32Found = cam32Out !== null;
     // Detect if DLL is still registered inside a user profile folder, missing on disk, or if legacy DirectShow mic entry remains
     const dll64OnDisk = fs.existsSync(path.join(SYSTEM_INSTALL_DIR, 'PhoneCamDevices64.dll'));
-    const inProgramFiles = camInproc ? camInproc.toLowerCase().includes('program files\\phonecam') && dll64OnDisk : false;
+    const normalizedInstallDir = SYSTEM_INSTALL_DIR.toLowerCase();
+    const inProgramFiles = camInproc
+      ? camInproc.toLowerCase().includes(normalizedInstallDir) && dll64OnDisk
+      : false;
     const needsUpdate = (camFound && (!mfFound || !cam32Found || !inProgramFiles)) || legacyMicFound;
 
     this.cameraDriverFound = camFound;
@@ -348,9 +351,14 @@ export class VirtualCamManager extends EventEmitter {
 
       bridge.on('exit', (code) => {
         if (this.bridgeProc === bridge) {
-          const reason =
-            this.lastBridgeStderr ||
-            (code && code !== 0 ? `Sanal kamera kapandı (kod ${code})` : undefined);
+          let reason: string | undefined;
+          if (code === 9 || /Failed to launch FFmpeg/i.test(this.lastBridgeStderr)) {
+            reason = 'FFmpeg bulunamadı. Sanal kamera için ffmpeg.exe dosyasını PATH veya bin/ klasörüne ekleyin.';
+          } else {
+            reason =
+              this.lastBridgeStderr ||
+              (code && code !== 0 ? `Sanal kamera kapandı (kod ${code})` : undefined);
+          }
           this.stop(reason);
         }
       });

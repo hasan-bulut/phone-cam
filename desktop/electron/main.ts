@@ -25,6 +25,7 @@ let currentConnection: ConnectionStatus = { state: 'disconnected' };
 let currentSettings: CameraSettings | null = null;
 let connectedUsbSerial: string | null = null;
 let rendererPreviewEnabled = true;
+let pendingDisconnectError: string | undefined;
 let lastVideoConfigPkt: { flags: number; timestampUs: number; data: Buffer } | null = null;
 
 function sendToRenderer(channel: string, payload: unknown) {
@@ -70,6 +71,14 @@ function createWindow() {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'));
   }
 
+  mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+  mainWindow.webContents.on('will-navigate', (event, url) => {
+    const devUrl = process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173';
+    if (!url.startsWith('file://') && !(isDev && url.startsWith(devUrl))) {
+      event.preventDefault();
+    }
+  });
+
   mainWindow.on('closed', () => {
     mainWindow = null;
   });
@@ -107,6 +116,7 @@ function setupServices() {
   wifiDiscovery.start();
 
   phoneClient.on('connected', () => {
+    pendingDisconnectError = undefined;
     updateConnection({ ...currentConnection, state: 'connected', error: undefined });
   });
 
@@ -130,6 +140,18 @@ function setupServices() {
   phoneClient.on('state_sync', (data: { streaming: boolean; settings: CameraSettings }) => {
     const prev = currentSettings;
     currentSettings = data.settings;
+    if (
+      prev &&
+      (prev.rotation !== data.settings.rotation || prev.mirrorH !== data.settings.mirrorH)
+    ) {
+      const restarted = vcamManager.updateTransform({
+        rotation: data.settings.rotation,
+        mirrorH: data.settings.mirrorH,
+      });
+      if (restarted) {
+        phoneClient.requestKeyframe();
+      }
+    }
     if (
       prev &&
       recorderManager.getStatus().recording &&
@@ -162,10 +184,15 @@ function setupServices() {
   });
 
   phoneClient.on('error', (msg: string) => {
+    pendingDisconnectError = msg;
     updateConnection({ ...currentConnection, error: msg });
   });
 
   phoneClient.on('disconnected', () => {
+    const disconnectErr =
+      pendingDisconnectError ||
+      (currentConnection.state === 'auth_required' ? currentConnection.error : undefined);
+    pendingDisconnectError = undefined;
     connectedUsbSerial = null;
     currentSettings = null;
     lastVideoConfigPkt = null;
@@ -173,7 +200,7 @@ function setupServices() {
     recorderManager.resetStreamState();
     vcamManager.stop();
     vcamManager.resetStreamState();
-    updateConnection({ state: 'disconnected' });
+    updateConnection({ state: 'disconnected', error: disconnectErr });
   });
 
   // Video Tee: VirtualCam + Zero-Copy MP4 Recorder + Renderer Preview (skipped completely when preview is hidden!)
@@ -218,6 +245,7 @@ function setupIpc() {
 
   ipcMain.handle('connect:usb', async (_e, { serial, pin }: { serial: string; pin?: string }) => {
     try {
+      pendingDisconnectError = undefined;
       connectedUsbSerial = serial;
       const usbDev = adbManager.getDevices().find((d) => d.serial === serial);
       updateConnection({
@@ -238,6 +266,7 @@ function setupIpc() {
 
   ipcMain.handle('connect:wifi', async (_e, { host, port, pin }: { host: string; port: number; pin?: string }) => {
     try {
+      pendingDisconnectError = undefined;
       connectedUsbSerial = null;
       const cleanHost = host.trim();
       updateConnection({
@@ -259,6 +288,7 @@ function setupIpc() {
   });
 
   ipcMain.handle('connect:disconnect', async () => {
+    pendingDisconnectError = undefined;
     connectedUsbSerial = null;
     currentSettings = null;
     lastVideoConfigPkt = null;
@@ -405,23 +435,35 @@ function setupIpc() {
   ipcMain.handle('presets:delete', (_e, id: string) => presetStore.delete(id));
 }
 
-app.whenReady().then(() => {
-  const allowedMediaPerms = new Set(['media', 'audioCapture', 'speaker-selection']);
-  session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
-    return allowedMediaPerms.has(String(permission));
-  });
-  session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
-    callback(allowedMediaPerms.has(String(permission)));
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
   });
 
-  setupServices();
-  setupIpc();
-  createWindow();
+  app.whenReady().then(() => {
+    const allowedMediaPerms = new Set(['media', 'audioCapture', 'speaker-selection']);
+    session.defaultSession.setPermissionCheckHandler((_wc, permission) => {
+      return allowedMediaPerms.has(String(permission));
+    });
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      callback(allowedMediaPerms.has(String(permission)));
+    });
 
-  app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    setupServices();
+    setupIpc();
+    createWindow();
+
+    app.on('activate', () => {
+      if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    });
   });
-});
+}
 
 let isQuitting = false;
 app.on('before-quit', (event) => {
