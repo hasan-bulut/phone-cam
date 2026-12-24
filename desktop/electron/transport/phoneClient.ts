@@ -1,6 +1,8 @@
 import net from 'net';
+import tls from 'tls';
 import { EventEmitter } from 'events';
-import { CameraSettings, DeviceCapabilities, TelemetryData } from '../sharedTypes';
+import { CameraSettings, DeviceCapabilities, ErrorCode, TelemetryData } from '../sharedTypes';
+import { normalizeFingerprint } from '../security/tlsCertManager';
 
 export const PACKET_VIDEO = 0x01;
 export const PACKET_AUDIO = 0x02;
@@ -32,19 +34,138 @@ export interface AudioPacketEvent {
   data: Buffer;
 }
 
+export interface ConnectOptions {
+  useTls?: boolean;
+  expectedFingerprint?: string;
+}
+
+export interface DisconnectedEvent {
+  reason: 'user' | 'peer_bye' | 'error' | 'timeout';
+  errorCode?: ErrorCode;
+  error?: string;
+}
+
 export class PhoneClient extends EventEmitter {
-  private socket: net.Socket | null = null;
+  private socket: net.Socket | tls.TLSSocket | null = null;
   private rxChunks: Buffer[] = [];
   private rxTotalBytes = 0;
   private pingTimer: NodeJS.Timeout | null = null;
   private connected = false;
   private handshakeReceived = false;
+  private encrypted = false;
+  private tlsFingerprint: string | undefined = undefined;
   private lastLatencyMs = 0;
   private lastRxTimeMs = 0;
 
-  connect(host: string, port: number, pin = ''): Promise<void> {
+  async connect(host: string, port: number, pin = '', opts?: ConnectOptions): Promise<{ encrypted: boolean; tlsFingerprint?: string }> {
     this.disconnect();
 
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    const wantTls = opts?.useTls !== undefined ? opts.useTls : !isLoopback;
+
+    if (wantTls) {
+      try {
+        return await this.connectTls(host, port, pin, opts?.expectedFingerprint);
+      } catch (err) {
+        const code = (err as { errorCode?: ErrorCode })?.errorCode;
+        // Never downgrade if the caller pinned a fingerprint or hit an explicit mismatch
+        if (code === 'ERR_TLS_FINGERPRINT_MISMATCH' || opts?.expectedFingerprint) {
+          throw err;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        const isPlainPeerFallback =
+          /wrong version number|packet length too long|ssl|tls|ECONNRESET|socket hang up/i.test(msg);
+        if (!isPlainPeerFallback) {
+          throw err;
+        }
+        // Older Android peer without TLS enabled on port 9876 — gracefully fall back to plain TCP
+        return await this.connectPlainTcp(host, port, pin);
+      }
+    }
+
+    return await this.connectPlainTcp(host, port, pin);
+  }
+
+  private connectTls(
+    host: string,
+    port: number,
+    pin: string,
+    expectedFingerprint?: string
+  ): Promise<{ encrypted: boolean; tlsFingerprint?: string }> {
+    return new Promise((resolve, reject) => {
+      const sock = tls.connect({
+        host,
+        port,
+        rejectUnauthorized: false,
+        minVersion: 'TLSv1.2',
+      });
+      this.socket = sock;
+      this.rxChunks = [];
+      this.rxTotalBytes = 0;
+      this.handshakeReceived = false;
+
+      let settled = false;
+
+      sock.setTimeout(6000);
+      sock.on('timeout', () => {
+        if (this.socket !== sock) return;
+        if (!this.connected) {
+          const err = Object.assign(new Error('Connection timed out'), {
+            errorCode: 'ERR_CONNECTION_TIMEOUT' as ErrorCode,
+          });
+          sock.destroy(err);
+        }
+      });
+
+      sock.on('secureConnect', () => {
+        if (this.socket !== sock) {
+          if (!settled) {
+            settled = true;
+            reject(new Error('Connection superseded'));
+          }
+          return;
+        }
+        const peerCert = sock.getPeerCertificate();
+        const fp = peerCert?.fingerprint256 ? normalizeFingerprint(peerCert.fingerprint256) : undefined;
+        if (expectedFingerprint && fp) {
+          const expectedNorm = normalizeFingerprint(expectedFingerprint);
+          if (!fp.startsWith(expectedNorm) && fp !== expectedNorm) {
+            settled = true;
+            this.cleanupSocket();
+            sock.destroy();
+            reject(
+              Object.assign(new Error('TLS certificate fingerprint mismatch'), {
+                errorCode: 'ERR_TLS_FINGERPRINT_MISMATCH' as ErrorCode,
+              })
+            );
+            return;
+          }
+        }
+        sock.setTimeout(0);
+        this.attachConnectedSocket(sock, pin, true, fp);
+        settled = true;
+        resolve({ encrypted: true, tlsFingerprint: fp });
+      });
+
+      sock.on('error', (err: Error) => {
+        if (!settled) {
+          settled = true;
+          if (this.socket === sock) {
+            this.cleanupSocket();
+          }
+          reject(err);
+        } else if (this.socket === sock) {
+          this.emit('error', { errorCode: 'ERR_CONNECTION_LOST' as ErrorCode, message: err.message });
+        }
+      });
+    });
+  }
+
+  private connectPlainTcp(
+    host: string,
+    port: number,
+    pin: string
+  ): Promise<{ encrypted: boolean; tlsFingerprint?: string }> {
     return new Promise((resolve, reject) => {
       const sock = new net.Socket();
       this.socket = sock;
@@ -58,7 +179,10 @@ export class PhoneClient extends EventEmitter {
       sock.on('timeout', () => {
         if (this.socket !== sock) return;
         if (!this.connected) {
-          sock.destroy(new Error('Connection timed out'));
+          const err = Object.assign(new Error('Connection timed out'), {
+            errorCode: 'ERR_CONNECTION_TIMEOUT' as ErrorCode,
+          });
+          sock.destroy(err);
         }
       });
 
@@ -71,9 +195,9 @@ export class PhoneClient extends EventEmitter {
           return;
         }
         sock.setTimeout(0);
-        this.attachConnectedSocket(sock, pin);
+        this.attachConnectedSocket(sock, pin, false, undefined);
         settled = true;
-        resolve();
+        resolve({ encrypted: false, tlsFingerprint: undefined });
       });
 
       sock.on('error', (err: Error) => {
@@ -84,16 +208,45 @@ export class PhoneClient extends EventEmitter {
           }
           reject(err);
         } else if (this.socket === sock) {
-          this.emit('error', err.message);
+          this.emit('error', { errorCode: 'ERR_CONNECTION_LOST' as ErrorCode, message: err.message });
         }
       });
     });
   }
 
-  private attachConnectedSocket(sock: net.Socket, pin: string) {
+  attachAcceptedSocket(
+    sock: net.Socket | tls.TLSSocket,
+    opts: { encrypted: boolean; tlsFingerprint?: string; leftover?: Buffer }
+  ) {
+    this.disconnect();
+    this.socket = sock;
+    this.rxChunks = [];
+    this.rxTotalBytes = 0;
+    this.handshakeReceived = false;
+
+    sock.on('error', (err: Error) => {
+      if (this.socket === sock) {
+        this.emit('error', { errorCode: 'ERR_CONNECTION_LOST' as ErrorCode, message: err.message });
+      }
+    });
+
+    this.attachConnectedSocket(sock, '', opts.encrypted, opts.tlsFingerprint);
+    if (opts.leftover && opts.leftover.length > 0) {
+      this.onRawData(opts.leftover);
+    }
+  }
+
+  private attachConnectedSocket(
+    sock: net.Socket | tls.TLSSocket,
+    pin: string,
+    encrypted: boolean,
+    tlsFingerprint?: string
+  ) {
     sock.setNoDelay(true);
     sock.setKeepAlive(true, 3000);
     this.connected = true;
+    this.encrypted = encrypted;
+    this.tlsFingerprint = tlsFingerprint;
     this.lastRxTimeMs = Date.now();
 
     sock.on('data', (chunk: Buffer) => {
@@ -108,24 +261,33 @@ export class PhoneClient extends EventEmitter {
       this.cleanupSocket();
       if (wasConnected) {
         if (!hadHandshake) {
-          this.emit(
-            'error',
-            'Telefondaki PhoneCam uygulamasına ulaşılamadı. Uygulamanın telefonda açık olduğundan emin olun.'
-          );
+          this.emit('disconnected', {
+            reason: 'error',
+            errorCode: 'ERR_PHONE_APP_NOT_RUNNING',
+            error: 'Telefondaki PhoneCam uygulamasına ulaşılamadı. Uygulamanın telefonda açık olduğundan emin olun.',
+          } as DisconnectedEvent);
+        } else {
+          this.emit('disconnected', {
+            reason: 'error',
+            errorCode: 'ERR_CONNECTION_LOST',
+          } as DisconnectedEvent);
         }
-        this.emit('disconnected');
       }
     });
 
     this.sendControl({
       op: 'HELLO',
-      clientName: 'PhoneCam Studio',
+      clientName: 'PhoneCam Desktop',
       protocolVersion: 1,
       pin,
     });
 
     this.startPingLoop();
-    this.emit('connected');
+    this.emit('connected', { encrypted, tlsFingerprint });
+  }
+
+  getConnectionSecurity(): { encrypted: boolean; tlsFingerprint?: string } {
+    return { encrypted: this.encrypted, tlsFingerprint: this.tlsFingerprint };
   }
 
   private peekHeader(): { type: number; flags: number; tsBig: bigint; payloadLen: number } {
@@ -211,8 +373,7 @@ export class PhoneClient extends EventEmitter {
       const { type, flags, tsBig, payloadLen } = this.peekHeader();
 
       if (payloadLen > MAX_PAYLOAD_BYTES) {
-        this.emit('error', `Protocol framing error (invalid payload size ${payloadLen})`);
-        this.forceDisconnect();
+        this.forceDisconnect('error', 'ERR_PROTOCOL_FRAMING', `Protocol framing error (invalid payload size ${payloadLen})`);
         return;
       }
 
@@ -251,7 +412,7 @@ export class PhoneClient extends EventEmitter {
         break;
       }
       case PACKET_BYE:
-        this.forceDisconnect();
+        this.forceDisconnect('peer_bye');
         break;
     }
   }
@@ -279,7 +440,7 @@ export class PhoneClient extends EventEmitter {
         break;
       }
       case 'DISCONNECT':
-        this.forceDisconnect();
+        this.forceDisconnect('peer_bye');
         break;
       case 'ERROR':
         this.emit('phone_error', {
@@ -303,7 +464,7 @@ export class PhoneClient extends EventEmitter {
       }
       this.socket.write(frame);
     } catch {
-      this.forceDisconnect();
+      this.forceDisconnect('error', 'ERR_CONNECTION_LOST');
     }
   }
 
@@ -315,7 +476,7 @@ export class PhoneClient extends EventEmitter {
   sendPin(pin: string) {
     this.sendControl({
       op: 'HELLO',
-      clientName: 'PhoneCam Studio',
+      clientName: 'PhoneCam Desktop',
       protocolVersion: 1,
       pin,
     });
@@ -345,8 +506,11 @@ export class PhoneClient extends EventEmitter {
     this.stopPingLoop();
     this.pingTimer = setInterval(() => {
       if (this.connected && Date.now() - this.lastRxTimeMs > RX_WATCHDOG_TIMEOUT_MS) {
-        this.emit('error', 'Telefonla bağlantı koptu (yanıt alınamıyor)');
-        this.forceDisconnect();
+        this.forceDisconnect(
+          'timeout',
+          'ERR_CONNECTION_TIMEOUT',
+          'Telefonla bağlantı koptu (yanıt alınamıyor)'
+        );
         return;
       }
       const nowUs = Math.floor(performance.now() * 1000);
@@ -365,12 +529,14 @@ export class PhoneClient extends EventEmitter {
     this.stopPingLoop();
     this.connected = false;
     this.handshakeReceived = false;
+    this.encrypted = false;
+    this.tlsFingerprint = undefined;
     this.rxChunks = [];
     this.rxTotalBytes = 0;
     this.socket = null;
   }
 
-  private forceDisconnect() {
+  private forceDisconnect(reason: DisconnectedEvent['reason'], errorCode?: ErrorCode, error?: string) {
     const wasConnected = this.connected;
     const sock = this.socket;
     this.cleanupSocket();
@@ -382,7 +548,7 @@ export class PhoneClient extends EventEmitter {
       }
     }
     if (wasConnected) {
-      this.emit('disconnected');
+      this.emit('disconnected', { reason, errorCode, error } as DisconnectedEvent);
     }
   }
 
@@ -390,7 +556,6 @@ export class PhoneClient extends EventEmitter {
     const sock = this.socket;
     if (sock && this.connected && !sock.destroyed) {
       try {
-        // Send graceful BYE so Android disconnects immediately (<20ms)
         this.writePacket(PACKET_BYE, 0, Math.floor(performance.now() * 1000), Buffer.alloc(0));
       } catch {
         // ignore

@@ -37,6 +37,8 @@ export class WifiDiscovery extends EventEmitter {
           host: ipv4,
           port,
           pinRequired: txt.pin === '1',
+          tlsSupported: txt.tls === '1',
+          certFingerprint: txt.fp ? txt.fp.toUpperCase() : undefined,
         };
         this.devices.set(id, { serviceKey, device: dev });
         this.emit('devices', this.getDevices());
