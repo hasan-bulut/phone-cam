@@ -1,0 +1,114 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master, "feat/**"]
+  pull_request:
+    branches: [main, master]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native-win:
+    name: Native C++ (MSVC x64/x86)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build DirectShow & Win11 MF Virtual Camera DLLs
+        working-directory: native/phonecam-dshow
+        shell: cmd
+        run: build.bat
+
+      - name: Build vcam-bridge.exe
+        working-directory: native/vcam-bridge
+        shell: cmd
+        run: build.bat
+
+      - name: Stage native binaries
+        shell: pwsh
+        run: |
+          Copy-Item native/phonecam-dshow/bin/PhoneCamDevices64.dll native/vcam-bridge/bin/PhoneCamDevices64.dll -Force
+          Copy-Item native/phonecam-dshow/bin/PhoneCamDevices32.dll native/vcam-bridge/bin/PhoneCamDevices32.dll -Force
+          Get-ChildItem native/vcam-bridge/bin | Format-Table Name, Length
+
+      - name: Upload native binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-win-bin
+          path: |
+            native/vcam-bridge/bin/vcam-bridge.exe
+            native/vcam-bridge/bin/PhoneCamDevices64.dll
+            native/vcam-bridge/bin/PhoneCamDevices32.dll
+          retention-days: 7
+
+  desktop-win:
+    name: Desktop (Electron + React + Tests)
+    runs-on: windows-latest
+    needs: native-win
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download native binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: native-win-bin
+          path: native/vcam-bridge/bin
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Install dependencies
+        working-directory: desktop
+        run: npm ci
+
+      - name: Typecheck
+        working-directory: desktop
+        run: npm run typecheck
+
+      - name: Run unit & integration tests
+        working-directory: desktop
+        run: npm test
+
+      - name: Build Renderer & Electron
+        working-directory: desktop
+        run: npm run build
+
+  android:
+    name: Android (JUnit + Debug & Release R8 APK)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Run JUnit tests and build Debug + Release APKs
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew testDebugUnitTest assembleDebug assembleRelease --no-daemon --console=plain
+
+      - name: Upload Android APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apks
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk
+          retention-days: 7

@@ -10,157 +10,157 @@
 
 ## Türkçe
 
-**PhoneCam**, Android telefonunuzu kablolu (**USB**) veya kablosuz (**Wi-Fi**) bağlantı üzerinden **yüksek kaliteli bir Windows web kamerası ve canlı mikrofon** olarak kullanmanızı sağlar. Dahili **`PhoneCam Camera`** sürücüsü sayesinde OBS veya ek sanal kamera yazılımlarına ihtiyaç duymadan **WhatsApp Masaüstü, Microsoft Teams, Zoom, Discord, OBS Studio, Windows Kamera ve web tarayıcılarında** doğrudan çalışır.
+**PhoneCam**, Android telefonunuzu kablolu (**USB**) veya şifreli kablosuz (**Wi-Fi TLS**) bağlantı üzerinden **yüksek kaliteli bir Windows web kamerası ve canlı mikrofon** olarak kullanmanızı sağlar. Dahili **`PhoneCam Camera`** sürücüsü sayesinde OBS veya ek sanal kamera yazılımlarına ihtiyaç duymadan **WhatsApp Masaüstü, Microsoft Teams, Zoom, Discord, OBS Studio, Windows Kamera ve web tarayıcılarında** doğrudan çalışır.
 
 ### Öne Çıkan Özellikler
 
-- **Dahili Windows Kamera Sürücüsü (`PhoneCam Camera`)**: Masaüstü uygulaması içinden tek tıkla kurulur. Hem **Windows 11 uygulamalarında** (WhatsApp Masaüstü, Windows Kamera, Mağaza uygulamaları) hem de **32/64-bit uygulamalarda** (Zoom, Discord, Teams, OBS, Chrome/Edge) doğal kamera olarak görünür.
-- **USB ve Wi-Fi Bağlantısı**:
+- **Sıfır Kurulum Sürtünmesi & Sistem Tanılama**:
+  - `adb.exe` ve `ffmpeg.exe` sistemde yoksa masaüstü uygulaması içinden **tek tıkla, SHA-256 doğrulamalı** resmi kaynaklardan otomatik indirilir.
+  - Üst çubuktaki **Sistem Tanılama** ekranı; ADB, FFmpeg, Sanal Kamera sürücüsü, Windows Güvenlik Duvarı ve ağ durumunu anlık denetler.
+  - Windows kaldırıcısı (**NSIS**) kaldırılırken sanal kamera sürücülerini ve güvenlik duvarı kurallarını sistemden eksiksiz temizler.
+- **Dahili Windows Kamera Sürücüsü (`PhoneCam Camera`) & GPU Hızlandırma**:
+  - Masaüstü uygulaması içinden tek tıkla kurulur; hem **Windows 11 uygulamalarında** (WhatsApp Masaüstü, Windows Kamera, Mağaza uygulamaları) hem de **32/64-bit uygulamalarda** (Zoom, Discord, Teams, OBS, Chrome/Edge) doğal kamera olarak görünür.
+  - Sanal kamera video çözme hattı **Direct3D 11 (`D3D11VA`) GPU donanım hızlandırması** kullanır ve desteklemeyen sistemlerde otomatik olarak CPU çözümlemeye geçer.
+- **USB, QR Kod ve TLS 1.2/1.3 Şifreli Wi-Fi Bağlantısı**:
   - **USB Kablo**: Telefonunuzu şarj ederken en düşük gecikme ve yüksek bant genişliği ile akıcı 4K/8K görüntü aktarımı.
-  - **Wi-Fi (Otomatik Algılama + Manuel IP)**: Aynı ağdaki telefonu otomatik bulur veya telefon ekranındaki **IP:Port** adresiyle bağlanır; isteğe bağlı **6 haneli PIN şifresi** destekler.
-- **Tam Donanım Kamera Erişimi**: Telefonunuzdaki tüm lensleri (**Ana, Ultra Geniş, Telefoto, Periskop, Ön Kamera**), cihazın desteklediği **8K**'ya kadar çözünürlükleri, **15–240 FPS** kare hızlarını ve donanımsal **H.264 / HEVC (H.265)** kodlamayı (**2–160 Mbps**) otomatik algılar.
-- **Tüm Lenslerde Doğal Renkli Zoom**: Dahili OpenGL GPU zoom hattı sayesinde ana kamera ve tüm alt fiziksel lenslerde renk bozulması (pembeleşme) olmadan akıcı yakınlaştırma, `0° / 90° / 180° / 270°` döndürme ve yatay aynalama sunar.
-- **Canlı Kamera Kontrolleri ve Hazır Profiller**:
-  - Önizlemeye tıklayarak **Dokunmatik Odaklama (AF/AE)** yapın veya **Manuel Odak** kullanın.
-  - **Pozlama** (EV veya manuel ISO / Enstantane), **Beyaz Dengesi** (hazır modlar veya Kelvin sürgüsü), **AE / AF / AWB kilitleri**, **Fiziksel Diyafram** *(destekleyen cihazlarda)*, **OIS/EIS sarsıntı önleme** ve **Fener parlaklık sürgüsü** *(HAL destekli cihazlarda)* kontrollerini canlı değiştirin.
-  - Ayarlarınızı özel **Profiller (*Ayarlarım*)** olarak kaydedip tek tıkla geri yükleyin.
-- **Mikrofon Yönlendirme ve Sadece Ses Modu**: **48 kHz Mono/Stereo** mikrofon sesini (`Camcorder`, `Ana Mikrofon`, `Görüşme / DSP`, `RAW / İşlenmemiş`) canlı kazanç ayarı ve VU metre ile istediğiniz bilgisayar ses çıkışına yönlendirin. Üst çubuktan kamerayı kapatarak telefonu yalnızca mikrofon veya kademeli fener modunda kullanın.
-- **Kayıpsız MP4 Kayıt, Fotoğraf Çekimi ve Güç Tasarrufu**:
-  - Akışı yeniden kodlamadan `.mp4` video kaydı ve tam çözünürlüklü `.png` fotoğraf çekimi (`%USERPROFILE%\Videos\PhoneCam`).
-  - Sanal kamera ve kayıt arka planda tam hızda çalışırken **Önizlemeyi Gizle** ile PC kaynaklarından tasarruf edin; **Ekranı Karart** ile telefon ekranını karartın.
-  - Masaüstü uygulamasında anlık **Türkçe / İngilizce (`TR` / `EN`)** dil değişimi.
+  - **Ters QR Kod Eşleştirme**: Masaüstü uygulamasındaki şifreli QR kodu telefon kamerasıyla okutarak IP veya PIN yazmadan anında bağlanın.
+  - **Wi-Fi TLS 1.2/1.3 Şifreleme**: Tüm Wi-Fi akışları EC P-256 sertifika parmak izi doğrulaması (QR pinleme / TOFU) ile uçtan uca şifrelenir; isteğe bağlı **6 haneli PIN** koruması da desteklenir.
+  - **Otomatik Yeniden Bağlanma & Son Cihazı Hatırlama**: Wi-Fi kopmalarında sanal kamerayı kapatmadan otomatik olarak yeniden bağlanır ve son bağlanan cihazı tek tıkla (veya açılışta otomatik) bağlar.
+- **Tam Donanım Kamera Erişimi & Canlı Kontroller**:
+  - Telefonunuzdaki tüm lensleri (**Ana, Ultra Geniş, Telefoto, Periskop, Ön Kamera**), cihazın desteklediği **8K**'ya kadar çözünürlükleri, **15–240 FPS** kare hızlarını ve donanımsal **H.264 / HEVC (H.265)** kodlamayı (**2–160 Mbps**) otomatik algılar.
+  - Dahili OpenGL GPU zoom hattıyla tüm lenslerde renk bozulması olmadan akıcı yakınlaştırma, `0° / 90° / 180° / 270°` döndürme ve yatay aynalama sunar.
+  - **Dokunmatik Odaklama (AF/AE)**, **Manuel Odak**, **Pozlama** (EV veya manuel ISO / Enstantane), **Beyaz Dengesi** (hazır modlar / Kelvin), **AE / AF / AWB kilitleri**, **Fiziksel Diyafram**, **OIS/EIS** ve **Fener parlaklık sürgüsü** kontrollerini canlı yönetin; ayarlarınızı **Profiller (*Ayarlarım*)** olarak kaydedin.
+- **Sesli Kayıpsız MP4 Kayıt, Sistem Tepsisi ve Global Kısayollar**:
+  - Video akışını yeniden kodlamadan (**zero-copy**) + telefon mikrofonunu **AAC 192 kbps** olarak birleştirip `.mp4` kaydedin veya tam çözünürlüklü `.png` fotoğraf çekin (`%USERPROFILE%\Videos\PhoneCam`).
+  - **Sistem Tepsisi (System Tray)** arka plan modu, Windows başlangıcında açılma ve Türkçe-Q `AltGr` güvenli **Global Kısayollar** (`Ctrl+Shift+F9` Kamera, `Ctrl+Shift+F10` Mikrofon, `Ctrl+Shift+F11` Kayıt, `Ctrl+Shift+F12` Fotoğraf).
+  - Hem Masaüstü hem Android uygulamasında tam **Türkçe / İngilizce (`TR` / `EN`)** dil desteği.
 
 ### Hızlı Başlangıç
 
 1. **Android Uygulamasını Kurun**
-   - **Android 8.0 ve üzeri** telefonunuza `app-debug.apk` dosyasını yükleyin.
+   - **Android 8.0 ve üzeri** telefonunuza [Releases](../../releases) sayfasından `PhoneCam-Android-*.apk` dosyasını yükleyin.
    - Uygulamayı açıp **Kamera** ve **Mikrofon** izinlerini verin *(Android 13+ cihazlarda bildirim izni de önerilir)*.
-2. **Windows Kamera Sürücüsünü Kurun *(İlk Kurulumda Tek Seferlik)***
-   - Bilgisayarda **PhoneCam** uygulamasını açın ve üstteki sürücü kartından (veya **Ses & Sürücü** sekmesinden) **Sürücüyü Kur** butonuna tıklayın.
-   - Yönetici onayını verin; `PhoneCam Camera` sistem genelinde kullanılabilir hale gelecektir.
+2. **Masaüstü Uygulamasını Açın & Tek Tıkla Hazırlayın *(İlk Kurulum)***
+   - Windows kurulum dosyasını (`PhoneCam Setup *.exe`) veya taşınabilir sürümü çalıştırın.
+   - Eksik araç uyarısı görünürse **Eksik Araçları İndir** butonuna tıklayın (`adb.exe` ve `ffmpeg.exe` SHA-256 doğrulamasıyla otomatik kurulur).
+   - **Sürücüyü Kur** butonuna tıklayıp Yönetici onayını verin; `PhoneCam Camera` sistem genelinde hazır olur.
 3. **Telefonu Bilgisayara Bağlayın**
-   - **USB Kablo ile *(4K/8K ve en düşük gecikme için önerilir)*:** Telefonda **Geliştirici Seçenekleri → USB Hata Ayıklama**'yı açın, kabloyu takıp telefonda çıkan onayı kabul edin ve bilgisayarda **Bağlan**'a tıklayın.
-   - **Wi-Fi ile:** Telefon ve bilgisayarı aynı Wi-Fi ağına bağlayın. Telefon otomatik listelenir; görünmezse telefon ekranındaki **IP:Port** bilgisini *(tek dokunuşla kopyalanabilir)* girin. İsterseniz telefondan 6 haneli **PIN Şifresi** açabilirsiniz.
+   - **QR Kod ile Wi-Fi *(En Hızlı Kablosuz)*:** Telefonda **PC QR Kodunu Tara** butonuna dokunup bilgisayar ekranındaki QR kodu okutun.
+   - **Otomatik Wi-Fi / Manuel IP:** Aynı Wi-Fi ağındaki telefon otomatik listelenir veya telefon ekranındaki **IP:Port** adresiyle TLS şifreli olarak bağlanabilirsiniz.
+   - **USB Kablo *(4K/8K ve en düşük gecikme)*:** Telefonda **USB Hata Ayıklama**'yı açın, kabloyu takıp telefonda çıkan onayı kabul edin ve bilgisayarda **Bağlan**'a tıklayın.
 4. **Sanal Kamerayı Başlatın**
-   - Masaüstü uygulamasının **üst çubuğundaki Sanal Kamera** butonuna *(veya **Ses & Sürücü** sekmesine)* tıklayın.
-   - WhatsApp, Zoom, Discord, Teams, OBS veya tarayıcınızdan kamera olarak **`PhoneCam Camera`** aygıtını seçin.
+   - Üst çubuktaki **Sanal Kamera** butonuna tıklayın ve WhatsApp, Zoom, Discord, Teams, OBS veya tarayıcınızdan **`PhoneCam Camera`** aygıtını seçin.
 
 ### Kontroller Özeti
 
 | Bölüm | Sunulan Kontroller |
 | :--- | :--- |
-| **Üst Çubuk** | Bağlantı türü ve gecikme (`ms`), canlı çözünürlük / kodek / FPS / bit hızı, telefon pil ve sıcaklığı, **Kamera Aç/Kapat**, **Mikrofon Aç/Kapat**, **Önizleme Aç/Kapat**, **Sanal Kamera**, **Video Kaydet**, **Fotoğraf Çek**, **Telefon Ekranını Karart**, **Bağlantıyı Kes**, **`TR/EN`** |
-| **Kamera Sekmesi** | Lens seçimi (ana + fiziksel lensler), Çözünürlük ve FPS seçimi, Kodek (`H.264` / `HEVC`) ve Bit Hızı (`2–160 Mbps`), Yakınlaştırma sürgüsü + hazır adımlar, Fener ve parlaklık sürgüsü, Döndürme (`0°–270°`) ve Yatay Aynalama |
-| **Görüntü Sekmesi** | Otomatik / Manuel Odaklama + AF Kilidi + Dokunmatik Odak, Fiziksel Diyafram *(destekleyen telefonlarda)*, EV Telafisi / Manuel ISO & Enstantane + AE Kilidi, Beyaz Dengesi + Kelvin (`2000K–10000K`) + AWB Kilidi, Sarsıntı Önleme (`OIS` / `EIS`) |
-| **Ses & Sürücü Sekmesi** | Sürücü kur/güncelle/kaldır durumu, Sanal Kamera çıkış çözünürlüğü (`Otomatik / 4K / 1080p / 720p`) ve başlat/durdur, Canlı VU metre, Ses Kazancı (`%0–%250`), Mikrofon Kaynağı ve Mono/Stereo seçimi, PC Ses Çıkış Aygıtı seçimi, Kayıt Klasörünü Aç |
+| **Üst Çubuk** | Bağlantı türü, **TLS güvenlik rozeti** ve gecikme (`ms`), canlı çözünürlük / kodek / FPS / bit hızı, telefon pil ve sıcaklığı, **Kamera / Mikrofon / Önizleme**, **Sanal Kamera**, **Video Kaydet**, **Fotoğraf Çek**, **Ekranı Karart**, **Sistem Tanılama**, **Bağlantıyı Kes**, **`TR/EN`** |
+| **Kamera Sekmesi** | Lens seçimi, Çözünürlük ve FPS, Kodek (`H.264` / `HEVC`) ve Bit Hızı (`2–160 Mbps`), Yakınlaştırma sürgüsü + hazır adımlar, Fener + parlaklık sürgüsü, Döndürme (`0°–270°`) ve Yatay Aynalama |
+| **Görüntü Sekmesi** | Otomatik / Manuel Odaklama + AF Kilidi + Dokunmatik Odak, Fiziksel Diyafram, EV Telafisi / Manuel ISO & Enstantane + AE Kilidi, Beyaz Dengesi + Kelvin (`2000K–10000K`) + AWB Kilidi, Sarsıntı Önleme (`OIS` / `EIS`) |
+| **Ses & Sürücü Sekmesi** | Sürücü kur/güncelle/kaldır, Sanal Kamera çıkış çözünürlüğü + **GPU (`D3D11VA`) hızlandırma**, **Sesli MP4 Kayıt (AAC)** anahtarı, Canlı VU metre, Ses Kazancı (`%0–%250`), Mikrofon Kaynağı ve Mono/Stereo, PC Ses Çıkış Aygıtı, Uygulama Tercihleri (Otomatik Yeniden Bağlan, Sistem Tepsisi, Başlangıçta Aç, Global Kısayollar) |
 | **Ayarlarım Sekmesi** | Mevcut kamera ayarlarını özel isimle profil olarak kaydetme, tek tıkla uygulama veya silme |
-| **Mobil Uygulama** | 2×2 canlı durum kartı (Çözünürlük, FPS, Bit Hızı, Pil/Sıcaklık), Bağlı Bilgisayar ve Kes butonu, tek dokunuşla kopyalanan Wi-Fi IP:Port, 6 haneli PIN anahtarı ve yenileme, USB ipucu, **Karart** ve **Kapat** butonları |
+| **Mobil Uygulama** | 2×2 canlı durum kartı, **PC QR Kodunu Tara** tarayıcısı (fener + odak), TLS parmak izi rozeti, tek dokunuşla kopyalanan Wi-Fi IP:Port, 6 haneli PIN anahtarı, **Karart** ve **Kapat** |
 
 ### Gereksinimler ve Sorun Giderme
 
-- **Gereksinimler**: Android **8.0+** telefon, Windows **10 / 11 (64-bit)** bilgisayar, sanal kamera ve MP4 kayıt için **`ffmpeg.exe`** (`PATH` veya `bin/` içinde), USB bağlantısı için **`adb.exe`** (Android SDK `platform-tools`, `bin/` veya `PATH`).
+- **Gereksinimler**: Android **8.0+** telefon, Windows **10 / 11 (64-bit)** bilgisayar. `adb.exe` ve `ffmpeg.exe` uygulama içinden tek tıkla otomatik indirilebilir (ayrıca sistem `PATH` üzerindeki kurulumlar da otomatik tanınır).
 
 | Sorun | Çözüm |
 | :--- | :--- |
-| **USB kablo ile telefon görünmüyor** | Telefonda **USB Hata Ayıklama**'nın açık olduğundan emin olun, telefonda çıkan izin uyarısını onaylayın ve `adb.exe` aracının `PATH` veya Android SDK içinde bulunduğunu doğrulayın. |
-| **Wi-Fi listesinde telefon çıkmıyor** | İki cihazın da aynı yerel ağda olduğunu kontrol edin (misafir ağlar mDNS keşfini engelleyebilir) veya telefondaki **IP:Port** adresini elle yazın. |
-| **`PhoneCam Camera` WhatsApp'ta görünmüyor** | Masaüstünde **Ses & Sürücü** sekmesinde **Sürücüyü Güncelle** uyarısı varsa tıklayıp ardından WhatsApp'ı yeniden başlatın. |
+| **USB kablo ile telefon görünmüyor** | Telefonda **USB Hata Ayıklama**'nın açık olduğundan emin olun, telefonda çıkan izin uyarısını onaylayın ve **Sistem Tanılama** penceresinden ADB durumunu kontrol edin. |
+| **Wi-Fi listesinde telefon çıkmıyor veya QR bağlanmıyor** | İki cihazın da aynı yerel ağda olduğunu kontrol edin; QR eşleştirme için Masaüstünde **Sistem Tanılama** penceresinden veya **Sürücüyü Kur** adımından Windows Güvenlik Duvarı kuralının eklendiğini doğrulayın. |
+| **`PhoneCam Camera` WhatsApp'ta görünmüyor** | **Ses & Sürücü** sekmesinde **Sürücüyü Güncelle** uyarısı varsa tıklayıp WhatsApp'ı yeniden başlatın. |
 | **Kamera açıkken fener parlaklık sürgüsü değişmiyor** | Bazı cihazların kamera HAL sürücüsü video sensörü açıkken LED akımını sabitler; üst çubuktan kamerayı kapatarak feneri bağımsız şekilde kademeli ayarlayabilirsiniz. |
-| **Sanal kamera veya kayıt başlamıyor** | `ffmpeg.exe` dosyasının `PATH` üzerinde veya uygulamanın `bin/` klasöründe erişilebilir olduğunu kontrol edin. |
 
 ---
 
 ## English
 
-**PhoneCam** turns your Android phone into a wired (**USB**) or wireless (**Wi-Fi**) **Windows webcam and live microphone** — complete with its own built-in **`PhoneCam Camera`** driver that works natively in WhatsApp Desktop, Microsoft Teams, Zoom, Discord, OBS Studio, Windows Camera, and web browsers without third-party virtual camera software.
+**PhoneCam** turns your Android phone into a wired (**USB**) or encrypted wireless (**Wi-Fi TLS**) **Windows webcam and live microphone** — complete with its own built-in **`PhoneCam Camera`** driver that works natively in WhatsApp Desktop, Microsoft Teams, Zoom, Discord, OBS Studio, Windows Camera, and web browsers without third-party virtual camera software.
 
 ### Highlights
 
-- **Built-In Windows Camera Driver (`PhoneCam Camera`)**: One-click installation right inside the desktop app enables native camera support across both **Windows 11 apps** (WhatsApp Desktop, Windows Camera, Store apps) and **32/64-bit desktop apps** (Zoom, Discord, Teams, OBS, Chrome/Edge).
-- **USB & Wi-Fi Connections**:
+- **Zero-Friction Setup & Built-In Diagnostics**:
+  - Missing `adb.exe` or `ffmpeg.exe`? Download and verify official binaries via **SHA-256** in **1 click** right inside the app — no manual `PATH` configuration required.
+  - Built-in **System Diagnostics** modal checks ADB, FFmpeg, Virtual Camera driver status, Windows Firewall rules, and network interfaces at a glance.
+  - Clean **NSIS Uninstaller** automatically unregisters the Virtual Camera driver and removes firewall rules when uninstalled.
+- **Built-In Windows Camera Driver (`PhoneCam Camera`) & GPU Hardware Decode**:
+  - One-click installation right inside the desktop app enables native camera support across both **Windows 11 apps** (WhatsApp Desktop, Windows Camera, Store apps) and **32/64-bit desktop apps** (Zoom, Discord, Teams, OBS, Chrome/Edge).
+  - Virtual camera decoding uses **Direct3D 11 (`D3D11VA`) GPU hardware acceleration** with automatic fallback to CPU decoding if unsupported.
+- **USB, Reverse QR Pairing & TLS 1.2/1.3 Encrypted Wi-Fi**:
   - **USB Cable**: Ultra-low latency and maximum bandwidth for smooth 4K/8K streaming while keeping your phone charged.
-  - **Wi-Fi (Auto-Discovery + Manual IP)**: Finds your phone automatically on the local network or connects directly via **IP:Port**, with optional **6-digit PIN** protection.
-- **Full Hardware Camera Access**: Automatically detects every lens on your phone (**Main, Ultra-Wide, Telephoto, Periscope, Front**), all supported resolutions up to **8K** *(device dependent)*, frame rates from **15 to 240 FPS**, and hardware **H.264 / HEVC (H.265)** encoding up to **160 Mbps**.
-- **Color-Accurate Zoom Across Every Lens**: Built-in GPU zoom pipeline delivers smooth magnification on all main and physical sub-lenses without color tint artifacts, alongside live `0° / 90° / 180° / 270°` rotation and horizontal mirror.
-- **Live Camera Controls & Presets**:
-  - Click anywhere on the preview for **Tap-to-Focus (AF/AE)** or switch to **Manual Focus**.
-  - Adjust **Exposure** (EV compensation or manual ISO & Shutter Speed), **White Balance** presets or **Kelvin slider**, **AE / AF / AWB locks**, physical **Aperture** *(where supported)*, **OIS/EIS stabilization**, and **Flashlight** with brightness slider *(on HAL-supported devices)*.
-  - Save custom **Presets** and apply them in one click.
-- **Microphone Routing & Audio-Only Mode**: Stream **48 kHz Mono/Stereo** phone audio (`Camcorder`, `Main Mic`, `Call/DSP`, or `RAW/Unprocessed`) with live gain control, VU meter, and selectable PC audio output routing. Pause video anytime to run in **Audio-Only** or standalone flashlight mode.
-- **Zero-Copy Recording, Snapshots & Power Savers**:
-  - Save lossless-remuxed **MP4** recordings and full-resolution **PNG** snapshots directly to `%USERPROFILE%\Videos\PhoneCam`.
-  - Hide **Desktop Preview** to save PC GPU/CPU resources while keeping Virtual Camera and recording active, or **Dim / Blackout** the Android screen while streaming.
-  - Instant **Turkish / English (`TR` / `EN`)** interface toggle in the desktop top bar.
+  - **Reverse QR Wi-Fi Pairing**: Point your phone at the encrypted QR code displayed in PhoneCam Desktop to connect instantly — no IP typing or PIN entry needed.
+  - **Wi-Fi TLS 1.2/1.3 Encryption**: All Wi-Fi streams are encrypted end-to-end with EC P-256 SHA-256 certificate fingerprint pinning (QR & mDNS TOFU), plus optional **6-digit PIN** protection.
+  - **Auto-Reconnect & Remember Last Device**: Seamlessly reconnects on Wi-Fi drops while keeping the Virtual Camera alive in standby, and reconnects your last device in 1 click (or automatically on launch).
+- **Full Hardware Camera Access & Live Controls**:
+  - Automatically detects every lens (**Main, Ultra-Wide, Telephoto, Periscope, Front**), supported resolutions up to **8K**, frame rates from **15 to 240 FPS**, and hardware **H.264 / HEVC (H.265)** encoding up to **160 Mbps**.
+  - Built-in GPU zoom pipeline delivers color-accurate zoom across every physical lens, plus live `0° / 90° / 180° / 270°` rotation and horizontal mirror.
+  - Adjust **Tap-to-Focus**, **Manual Focus**, **Exposure** (EV or manual ISO & Shutter), **White Balance** presets or **Kelvin slider**, **AE / AF / AWB locks**, physical **Aperture**, **OIS/EIS stabilization**, **Flashlight brightness**, and saved **Presets**.
+- **Audio-Enabled Zero-Copy MP4 Recording, System Tray & Global Hotkeys**:
+  - Remux H.264/HEVC video (**zero-copy**) together with **48 kHz phone microphone audio (AAC 192 kbps)** directly into `.mp4`, or snap full-resolution `.png` photos (`%USERPROFILE%\Videos\PhoneCam`).
+  - **System Tray** background mode, launch on Windows startup, and `AltGr`-safe **Global Hotkeys** (`Ctrl+Shift+F9` Camera, `Ctrl+Shift+F10` Mic, `Ctrl+Shift+F11` Record, `Ctrl+Shift+F12` Snapshot).
+  - Full **English / Turkish (`EN` / `TR`)** localization across both Desktop and Android.
 
 ### Quick Start
 
 1. **Install on Android**
-   - Install `app-debug.apk` on any phone running **Android 8.0 or newer**.
+   - Install `PhoneCam-Android-*.apk` from [Releases](../../releases) on any phone running **Android 8.0 or newer**.
    - Open **PhoneCam** and grant **Camera** and **Microphone** permissions *(notifications permission recommended on Android 13+)*.
-2. **Install the Windows Camera Driver *(First Time Only)***
-   - Launch **PhoneCam** on Windows and click **Install Driver** on the welcome banner *(or inside the **Audio & Driver** tab)*.
-   - Approve the Windows Administrator prompt so **`PhoneCam Camera`** registers system-wide.
+2. **Launch Desktop & 1-Click Setup *(First Time Only)***
+   - Run `PhoneCam Setup *.exe` (or the portable `.exe`) on Windows.
+   - If prompted for missing tools, click **Download Missing Tools** (`adb.exe` & `ffmpeg.exe` are downloaded and verified by SHA-256 automatically).
+   - Click **Install Driver** and approve the Administrator prompt so **`PhoneCam Camera`** registers system-wide.
 3. **Connect Phone to PC**
-   - **Option A — USB Cable *(Recommended for 4K/8K & lowest latency)*:** Enable **Developer Options → USB Debugging** on your phone, plug in the USB cable, accept the RSA prompt on the phone screen, and click **Connect**.
-   - **Option B — Wi-Fi (Wireless):** Connect both devices to the same Wi-Fi network. Your phone appears automatically, or enter the **IP:Port** shown on the phone screen *(one-tap copy supported)*. Optionally enable the 6-digit **PIN** on the phone.
+   - **Option A — QR Code Wi-Fi *(Fastest Wireless)*:** Tap **Scan PC QR Code** on Android and point it at the QR code shown in PhoneCam Desktop.
+   - **Option B — Auto Wi-Fi / Manual IP:** Your phone appears automatically on the same subnet (TLS encrypted), or connect using the **IP:Port** displayed on the phone screen.
+   - **Option C — USB Cable *(Recommended for 4K/8K & lowest latency)*:** Enable **USB Debugging** on Android, plug in USB, accept the phone's RSA authorization prompt, and click **Connect**.
 4. **Start the Virtual Camera**
-   - Click the **Virtual Camera** button in the desktop **top toolbar** *(or in **Audio & Driver**)*.
-   - Select **`PhoneCam Camera`** in WhatsApp Desktop, Zoom, Discord, Microsoft Teams, OBS Studio, Windows Camera, or your browser.
-
-### Controls & Modes Overview
-
-| Area | Available Controls |
-| :--- | :--- |
-| **Top Toolbar** | Connection status & latency (`ms`), live resolution / codec / FPS / bitrate, phone battery & temperature, **Camera On/Off**, **Mic On/Off**, **Preview On/Off**, **Virtual Camera**, **Record MP4**, **Snapshot**, **Dim Phone Screen**, **Disconnect**, **`TR/EN`** switcher |
-| **Camera Tab** | Lens switcher (main & physical lenses), Resolution & FPS picker, Codec (`H.264` / `HEVC`) & Bitrate (`2–160 Mbps`), Smooth Zoom slider + presets, Flashlight toggle + brightness slider, Rotation (`0°–270°`) & Horizontal Mirror |
-| **Image Tab** | Auto / Manual Focus + AF Lock & Tap-to-Focus, Physical Aperture *(multi-aperture phones)*, Auto EV / Manual ISO & Shutter + AE Lock, White Balance presets / Kelvin (`2000K–10000K`) + AWB Lock, Anti-Shake (`OIS` / `EIS`) |
-| **Audio & Driver Tab** | Built-in Driver install/update/uninstall status, Virtual Camera output preset (`Auto / 4K / 1080p / 720p`) & start/stop, Live VU meter, Mic Gain (`0%–250%`), Mic Source & Mono/Stereo toggle, PC Audio Output routing, Open Recordings Folder |
-| **Presets Tab** | Save current camera profile under a custom name, apply saved profiles with one click, or delete unused presets |
-| **Android App** | Clean 2×2 live stats card (Resolution, FPS, Bitrate, Battery/Temp), Connected PC & Disconnect button, Wi-Fi IP:Port with 1-tap copy, 6-digit PIN toggle & refresh, USB hint card, **Dim Screen (Blackout)** & **Stop** controls |
+   - Click **Virtual Camera** in the desktop top toolbar and select **`PhoneCam Camera`** in WhatsApp Desktop, Zoom, Discord, Microsoft Teams, OBS Studio, Windows Camera, or your browser.
 
 ### Requirements & Troubleshooting
 
-- **Requirements**: Android **8.0+** phone, Windows **10 / 11 (64-bit)** PC, **`ffmpeg.exe`** in `PATH` or `bin/` (for Virtual Camera & MP4 recording), and **`adb.exe`** in `PATH`, Android SDK `platform-tools`, or `bin/` (for USB connections).
+- **Requirements**: Android **8.0+** phone, Windows **10 / 11 (64-bit)** PC. `adb.exe` and `ffmpeg.exe` can be installed in 1 click directly inside the desktop app (or detected automatically from `PATH`).
 
 | Issue | Solution |
 | :--- | :--- |
-| **USB phone not detected** | Ensure **USB Debugging** is enabled in Developer Options, accept the phone's RSA authorization popup, and verify `adb.exe` is in `PATH` or Android SDK `platform-tools`. |
-| **Phone doesn't appear on Wi-Fi** | Confirm both devices are on the same subnet (guest networks block mDNS) or type the **IP:Port** shown on the phone app manually. |
+| **USB phone not detected** | Ensure **USB Debugging** is enabled, accept the RSA prompt on your phone, and check ADB status inside **System Diagnostics**. |
+| **Phone doesn't appear on Wi-Fi or QR fails** | Confirm both devices are on the same local network (guest networks block peer-to-peer traffic) and verify Windows Firewall allows PhoneCam QR pairing in **System Diagnostics**. |
 | **`PhoneCam Camera` missing in WhatsApp / Store apps** | Open **Audio & Driver**; if **Update Driver** is shown, click it once and restart WhatsApp or your browser. |
-| **Torch brightness slider doesn't dim during video** | Some device camera drivers lock LED current while the video sensor is active. Turn off **Camera** from the top bar to use multi-level standalone torch dimming. |
-| **Virtual Camera or Recording fails to start** | Verify `ffmpeg.exe` is installed and accessible in `PATH` or placed in the desktop app's `bin/` directory. |
+| **Torch brightness slider doesn't dim during video** | Some device camera HALs lock LED current while the video sensor is active. Turn off **Camera** from the top bar for standalone multi-level torch control. |
 
 ---
 
 ## Geliştiriciler İçin / For Developers
 
 <details>
-<summary>Mimari, Proje Yapısı ve Kaynak Koddan Derleme / Architecture, Project Structure & Build from Source</summary>
+<summary>Mimari, Proje Yapısı, Testler ve Kaynak Koddan Derleme / Architecture, Project Structure, Tests & Build from Source</summary>
 
 ### Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Android["Android App (Kotlin · Camera2 · OpenGL ES · MediaCodec)"]
+    subgraph Android["Android App (Kotlin · Camera2 · OpenGL ES · MediaCodec · ZXing)"]
         CAP["CapabilityScanner (Camera2 ∩ MediaCodec)"]
         CAM["Camera2Controller + GlVideoSurfaceBridge"]
         ENC["HW H.264 / HEVC Encoder + 48 kHz Audio"]
-        SRV["TCP Stream Server + mDNS"]
+        SRV["TLS 1.2/1.3 Stream Server + mDNS + QR Scanner"]
         CAP -. "Capabilities JSON" .-> SRV
         CAM --> ENC --> SRV
     end
 
     subgraph Link["Transport"]
-        USB["USB (ADB Forward)"]
-        WIFI["Wi-Fi LAN (TCP / mDNS)"]
+        USB["USB (ADB Forward · Plain Loopback)"]
+        WIFI["Wi-Fi LAN (TLS 1.2/1.3 · Cert Pinned / QR)"]
     end
 
     subgraph Desktop["Windows Desktop (Electron · React · Native C++)"]
-        CORE["Transport & Control Manager"]
-        UI["WebCodecs Preview + PC Audio Routing"]
-        BR["vcam-bridge.exe (Kernel Pipe + FFmpeg)"]
+        CORE["PhoneClient + QrPairingServer + Auto-Reconnect + Tray/Hotkeys"]
+        TOOLS["SHA-256 ToolManager (ADB/FFmpeg) + Diagnostics"]
+        UI["WebCodecs Preview + PC Audio Routing + TR/EN i18n"]
+        BR["vcam-bridge.exe (Kernel Pipe + FFmpeg D3D11VA/CPU)"]
         DRV["PhoneCamDevices64/32.dll (Win11 MF + DirectShow)"]
-        REC["Zero-Copy MP4 Recorder + PNG Snapshots"]
+        REC["Zero-Copy Video + Named Pipe AAC MP4 Recorder"]
         CORE --> UI
         CORE --> BR --> DRV
         CORE --> REC
@@ -174,17 +174,18 @@ flowchart LR
 
 ```text
 phone_cam/
+├── .github/workflows/         # CI (MSVC + Desktop + Android) & tag-based Release workflow
 ├── shared/
-│   └── protocol.md            # Binary packet framing & JSON control protocol
-├── android/                   # Android app (Kotlin, minSdk 26, Camera2, Jetpack Compose)
+│   └── protocol.md            # Binary packet framing, TLS & QR pairing protocol (v1.1)
+├── android/                   # Android app (Kotlin, minSdk 26, Camera2, Compose, R8, JUnit)
 ├── native/
 │   ├── common/                # Shared memory layout (PhoneCamVideoShm_v1)
 │   ├── phonecam-dshow/        # Windows 11 MF Virtual Camera & 32/64-bit DirectShow driver
-│   └── vcam-bridge/           # Native C++ kernel-pipe FFmpeg bridge & MF registration tool
-└── desktop/                   # Windows Desktop app (Electron, React, TypeScript, Tailwind)
+│   └── vcam-bridge/           # Native C++ kernel-pipe FFmpeg bridge (D3D11VA + CPU) & MF tool
+└── desktop/                   # Windows Desktop app (Electron, React, TS, Tailwind, Node tests)
 ```
 
-### Build Commands
+### Build & Test Commands
 
 1. **Native Driver & Virtual Camera Bridge** *(Visual Studio MSVC x64/x86 + Windows 11 SDK)*:
 ```bat
@@ -197,20 +198,22 @@ copy ..\phonecam-dshow\bin\PhoneCamDevices64.dll bin\PhoneCamDevices64.dll
 copy ..\phonecam-dshow\bin\PhoneCamDevices32.dll bin\PhoneCamDevices32.dll
 ```
 
-2. **Android App (APK)** *(JDK 17+ & Android SDK API 35)*:
+2. **Android App (Tests, Debug & R8 Release APK)** *(JDK 17+ & Android SDK API 35)*:
 ```bat
 cd android
-gradlew.bat assembleDebug
-adb install -r app\build\outputs\apk\debug\app-debug.apk
+gradlew.bat testDebugUnitTest assembleDebug assembleRelease
 ```
+Optional Release Signing: provide `android/keystore.properties` (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) or environment variables `PHONECAM_KEYSTORE_PATH`, `PHONECAM_KEYSTORE_PASSWORD`, `PHONECAM_KEY_ALIAS`, `PHONECAM_KEY_PASSWORD`.
 
-3. **Windows Desktop App** *(Node.js 20+)*:
+3. **Windows Desktop App (Tests, Dev & Installer)** *(Node.js 20+)*:
 ```bat
 cd desktop
-npm install
+npm ci
+npm run typecheck
+npm test
 npm start
 ```
-To package Windows `.exe` / portable builds:
+To package Windows NSIS installer & Portable `.exe`:
 ```bat
 cd desktop
 npm run dist:win

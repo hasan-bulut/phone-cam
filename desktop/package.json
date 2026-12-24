@@ -1,6 +1,6 @@
 {
   "name": "phonecam-desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "PhoneCam — Android Camera & Microphone for Windows PC",
   "main": "dist-electron/main.js",
   "scripts": {

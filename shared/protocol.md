@@ -1,22 +1,40 @@
-# PhoneCam Wire Protocol Specification (v1.0)
+# PhoneCam Wire Protocol Specification (v1.1)
 
-PhoneCam uses a single unified TCP connection for both **USB (`adb forward tcp:9876 tcp:9876`)** and **Wi-Fi LAN (`<phone-ip>:9876`)** with a lightweight binary packet header carrying Video NAL units, Audio PCM frames, JSON control messages, and Ping/Pong latency probes.
+PhoneCam uses a single unified TCP/TLS stream for both **USB (`adb forward tcp:9876 tcp:9876`)** and **Wi-Fi LAN (`<phone-ip>:9876` or reverse QR pairing on PC port `9877..9890`)** with a lightweight binary packet header carrying Video NAL units, Audio PCM frames, JSON control messages, and Ping/Pong latency probes.
 
 ---
 
-## 1. Transport & Discovery
+## 1. Transport, Encryption & Discovery
 
-- **Default TCP Port**: `9876` (configurable if port is busy).
-- **USB Mode**:
+- **Default Android Listener Port**: `9876`
+- **USB Mode (Loopback Plain TCP)**:
   - Desktop runs `adb forward tcp:<localPort> tcp:9876` (one local port per connected Android serial).
-  - Desktop connects TCP socket to `127.0.0.1:<localPort>`.
-- **Wi-Fi Mode**:
+  - Desktop connects plain TCP to `127.0.0.1:<localPort>` (USB cable is physically point-to-point; loopback skips TLS overhead for maximum 4K/8K throughput).
+- **Wi-Fi Mode (TLS 1.2/1.3 Encrypted)**:
+  - On first launch, Android generates a persistent self-signed **EC P-256 X.509 v3** certificate (`PKCS12`) and computes its 64-char uppercase hex **SHA-256 fingerprint**.
+  - Android upgrades all non-loopback incoming connections on port `9876` to **TLS 1.2 / 1.3** (`useClientMode = false`).
   - Android advertises mDNS/NSD service `_phonecam._tcp.` on port `9876` with TXT records:
     - `name`: Device marketing name (e.g. `Galaxy S24 Ultra`)
     - `model`: `Build.MODEL`
     - `ver`: `1`
     - `pin`: `1` if PIN required, `0` otherwise
+    - `tls`: `1` when TLS is active
+    - `fp`: First 16 hex chars of the device's SHA-256 certificate fingerprint (used by Desktop for certificate pinning / TOFU verification)
+  - Desktop connects via TLS (`minVersion: TLSv1.2`) and verifies the peer certificate's SHA-256 fingerprint prefix when provided via mDNS or saved device history (aborting with `ERR_TLS_FINGERPRINT_MISMATCH` on mismatch). When connecting unpinned to a legacy v1.0 phone without TLS, Desktop gracefully falls back to plain TCP.
   - Android displays its LAN IPv4 address for manual IP fallback when multicast discovery is blocked on the router.
+- **Reverse QR Wi-Fi Pairing (PC -> Phone QR, TLS Pinned)**:
+  - Desktop starts a local TLS server (`QrPairingServer`) on port `9877` (auto-falling back up to `9890` if busy) using its own persistent EC P-256 self-signed certificate and a 12-hex-char one-time `token`.
+  - Desktop renders a QR code containing the compact URI:
+    - `pc://<ip1>[,<ip2>]:<port>/<token>/<fp16>` (where `<fp16>` is the first 16 uppercase hex chars of Desktop's SHA-256 cert fingerprint; legacy `phonecam-pc://...` URIs are also accepted by Android).
+  - Android scans the QR code with Camera2 + ZXing, opens a pinned TLS 1.2/1.3 client socket to the PC host(s), aborts immediately if Desktop's cert fingerprint does not match `<fp16>`, and sends a `PAIR_HELLO` control packet (`0x03`):
+    ```json
+    {
+      "op": "PAIR_HELLO",
+      "token": "<one-time-token>",
+      "name": "Galaxy S24 Ultra"
+    }
+    ```
+  - Desktop verifies `token` in constant time (`crypto.timingSafeEqual`), rotates the one-time token, adopts the live TLS socket into `PhoneClient`, and proceeds straight to `HELLO` (pre-authenticated — no PIN prompt needed since scanning the physical QR code proves proximity).
 
 ---
 
