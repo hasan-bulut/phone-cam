@@ -3,21 +3,33 @@ import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
 import { DiscoveredDevice } from '../sharedTypes';
+import { ToolManager } from '../tools/toolManager';
 
 export class AdbManager extends EventEmitter {
   private adbPath: string | null = null;
+  private adbAvailable = true;
   private pollTimer: NodeJS.Timeout | null = null;
   private isPolling = false;
   private devices: DiscoveredDevice[] = [];
   private forwardedPorts = new Map<string, number>();
   private nextLocalPort = 19876;
 
-  constructor(private resourcesPath: string) {
+  constructor(private resourcesPath: string, private toolManager?: ToolManager) {
     super();
     this.adbPath = this.resolveAdbPath();
   }
 
+  refreshBinaryPath() {
+    this.adbPath = this.resolveAdbPath();
+  }
+
+  isAdbAvailable(): boolean {
+    return this.adbAvailable;
+  }
+
   private resolveAdbPath(): string | null {
+    const managed = this.toolManager?.resolveAdbPath();
+    if (managed) return managed;
     const candidates: string[] = [
       path.join(this.resourcesPath, 'bin', 'adb.exe'),
       path.join(process.cwd(), 'bin', 'adb.exe'),
@@ -74,6 +86,7 @@ export class AdbManager extends EventEmitter {
     this.isPolling = true;
     try {
       const out = await this.execAdb(['devices', '-l']);
+      this.adbAvailable = true;
       const parsed: DiscoveredDevice[] = [];
       const lines = out.split(/\r?\n/);
 
@@ -107,7 +120,11 @@ export class AdbManager extends EventEmitter {
         this.emit('devices', parsed);
       }
       return parsed;
-    } catch {
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/ENOENT|not found|not recognized/i.test(msg)) {
+        this.adbAvailable = false;
+      }
       if (this.devices.length > 0) {
         this.devices = [];
         this.emit('devices', []);

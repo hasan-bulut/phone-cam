@@ -9,17 +9,20 @@
     "build:electron": "node -e \"require('fs').rmSync('dist-electron',{recursive:true,force:true})\" && tsc -p tsconfig.electron.json",
     "build": "npm run build:renderer && npm run build:electron",
     "typecheck": "tsc --noEmit && tsc -p tsconfig.electron.json --noEmit",
+    "test": "npm run build:electron && node --test tests/*.test.mjs",
     "start": "npm run build && electron .",
     "dist:win": "npm run build && electron-builder --win"
   },
   "dependencies": {
     "bonjour-service": "^1.2.1",
     "lucide-react": "^0.468.0",
+    "qrcode": "^1.5.4",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@types/node": "^22.9.0",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^18.3.12",
     "@types/react-dom": "^18.3.1",
     "@vitejs/plugin-react": "^4.3.3",
@@ -42,6 +45,7 @@
     "files": [
       "dist/**/*",
       "dist-electron/**/*",
+      "assets/**/*",
       "package.json"
     ],
     "extraResources": [
@@ -56,6 +60,7 @@
       }
     ],
     "win": {
+      "icon": "packaging/icon.ico",
       "target": [
         {
           "target": "nsis",
@@ -74,7 +79,8 @@
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true
+      "createDesktopShortcut": true,
+      "include": "packaging/installer.nsh"
     }
   }
 }
