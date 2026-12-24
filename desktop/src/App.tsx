@@ -3,17 +3,22 @@ import { TopBar } from './components/TopBar';
 import { ConnectionView } from './components/ConnectionView';
 import { VideoCanvas } from './components/VideoCanvas';
 import { ControlSidebar, VcamResolutionPreset } from './components/ControlSidebar';
+import { DiagnosticsModal } from './components/DiagnosticsModal';
 import { useVideoDecoder } from './hooks/useVideoDecoder';
 import { useAudioPlayer } from './hooks/useAudioPlayer';
-import { Lang, translations } from './i18n';
+import { Lang, translateError, translations } from './i18n';
 import {
+  AppSettings,
   CameraPreset,
   CameraSettings,
   ConnectionStatus,
   DeviceCapabilities,
   DiscoveredDevice,
+  QrPairingInfo,
   RecordingStatus,
   TelemetryData,
+  ToolDownloadProgress,
+  ToolsStatus,
   VirtualCamStatus,
 } from './types';
 
@@ -75,6 +80,11 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [previewEnabled, setPreviewEnabled] = useState(true);
   const [installingDriver, setInstallingDriver] = useState(false);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
+  const [toolsStatus, setToolsStatus] = useState<ToolsStatus | null>(null);
+  const [toolProgress, setToolProgress] = useState<ToolDownloadProgress | null>(null);
+  const [appSettings, setAppSettings] = useState<AppSettings | null>(null);
+  const [qrInfo, setQrInfo] = useState<QrPairingInfo | null>(null);
 
   const [vcamStatus, setVcamStatus] = useState<VirtualCamStatus>({
     active: false,
@@ -100,7 +110,14 @@ export default function App() {
   const patchTimerRef = useRef<number | null>(null);
   const previewEnabledRef = useRef(previewEnabled);
   const videoEnabledRef = useRef(true);
+  const langRef = useRef<Lang>(lang);
+  const snapshotHandlerRef = useRef<() => void>(() => {});
   const t = translations[lang];
+
+  useEffect(() => {
+    langRef.current = lang;
+    void window.phonecam?.setAppLang(lang);
+  }, [lang]);
 
   useEffect(() => {
     previewEnabledRef.current = previewEnabled;
@@ -145,13 +162,17 @@ export default function App() {
     void window.phonecam.listPresets().then(setPresets);
     void window.phonecam.getVcamStatus().then(setVcamStatus);
     void window.phonecam.getRecordingStatus().then(setRecordingStatus);
+    void window.phonecam.getToolsStatus(false).then(setToolsStatus);
+    void window.phonecam.getAppSettings().then(setAppSettings);
+    void window.phonecam.getQrPairingInfo().then(setQrInfo);
     void window.phonecam.setPreviewEnabled(true);
+    void window.phonecam.setAppLang(langRef.current);
 
     const unsubs = [
       window.phonecam.onDevices(setDevices),
       window.phonecam.onConnectionStatus((st) => {
         setConnection(st);
-        if (st.state === 'disconnected') {
+        if (st.state === 'disconnected' || st.state === 'reconnecting') {
           if (patchTimerRef.current !== null) {
             window.clearTimeout(patchTimerRef.current);
             patchTimerRef.current = null;
@@ -163,6 +184,9 @@ export default function App() {
           setTelemetry(null);
           audioPlayer.resetVu();
           resetDecoder();
+          if (st.state === 'disconnected') {
+            void window.phonecam?.getQrPairingInfo().then(setQrInfo);
+          }
         }
       }),
       window.phonecam.onCapabilities((caps) => {
@@ -201,21 +225,29 @@ export default function App() {
       }),
       window.phonecam.onVcamStatus((st) => {
         setVcamStatus(st);
-        if (st.error && st.error !== lastToastedVcamErrRef.current) {
-          lastToastedVcamErrRef.current = st.error;
-          showToast(st.error);
-        } else if (!st.error) {
+        const errMsg = translateError(langRef.current, st.errorCode, st.error);
+        if (errMsg && errMsg !== lastToastedVcamErrRef.current) {
+          lastToastedVcamErrRef.current = errMsg;
+          showToast(errMsg);
+        } else if (!errMsg) {
           lastToastedVcamErrRef.current = undefined;
         }
       }),
       window.phonecam.onRecordingStatus((st) => {
         setRecordingStatus(st);
-        if (st.error && st.error !== lastToastedRecErrRef.current) {
-          lastToastedRecErrRef.current = st.error;
-          showToast(st.error);
-        } else if (!st.error) {
+        const errMsg = translateError(langRef.current, st.errorCode, st.error);
+        if (errMsg && errMsg !== lastToastedRecErrRef.current) {
+          lastToastedRecErrRef.current = errMsg;
+          showToast(errMsg);
+        } else if (!errMsg) {
           lastToastedRecErrRef.current = undefined;
         }
+      }),
+      window.phonecam.onToolsStatus(setToolsStatus),
+      window.phonecam.onToolProgress(setToolProgress),
+      window.phonecam.onAppSettings(setAppSettings),
+      window.phonecam.onShortcutSnapshot(() => {
+        snapshotHandlerRef.current();
       }),
       window.phonecam.onVideoPacket((pkt) => {
         if (!previewEnabledRef.current || !videoEnabledRef.current) return;
@@ -335,8 +367,9 @@ export default function App() {
       setVcamStatus(res.status);
       if (res.ok) {
         showToast(t.driverInstallSuccess);
-      } else if (res.error) {
-        showToast(res.error);
+      } else {
+        const msg = translateError(lang, res.errorCode, res.error);
+        if (msg) showToast(msg);
       }
     } finally {
       setInstallingDriver(false);
@@ -349,10 +382,29 @@ export default function App() {
     try {
       const res = await window.phonecam.uninstallDriver();
       setVcamStatus(res.status);
-      if (res.error) showToast(res.error);
+      const msg = translateError(lang, res.errorCode, res.error);
+      if (msg) showToast(msg);
     } finally {
       setInstallingDriver(false);
     }
+  };
+
+  const handleDownloadTool = async (tool: 'adb' | 'ffmpeg') => {
+    if (!window.phonecam) return;
+    const res = await window.phonecam.downloadTool(tool);
+    setToolsStatus(res.status);
+    if (res.ok) {
+      showToast(`${tool.toUpperCase()} ${t.toolsInstalledToast}`);
+    } else {
+      const msg = translateError(lang, res.errorCode, res.error);
+      if (msg) showToast(msg);
+    }
+  };
+
+  const handleUpdateAppSettings = async (patch: Partial<AppSettings>) => {
+    if (!window.phonecam) return;
+    const next = await window.phonecam.updateAppSettings(patch);
+    setAppSettings(next);
   };
 
   const handleChangeVcamPreset = async (nextPreset: VcamResolutionPreset) => {
@@ -369,9 +421,10 @@ export default function App() {
         mirrorH: settings?.mirrorH,
         rotation: settings?.rotation,
       });
-      if (st.error && st.error !== lastToastedVcamErrRef.current) {
-        lastToastedVcamErrRef.current = st.error;
-        showToast(st.error);
+      const errMsg = translateError(lang, st.errorCode, st.error);
+      if (errMsg && errMsg !== lastToastedVcamErrRef.current) {
+        lastToastedVcamErrRef.current = errMsg;
+        showToast(errMsg);
       }
     }
   };
@@ -387,9 +440,10 @@ export default function App() {
         mirrorH: settings?.mirrorH,
         rotation: settings?.rotation,
       });
-      if (st.error && st.error !== lastToastedVcamErrRef.current) {
-        lastToastedVcamErrRef.current = st.error;
-        showToast(st.error);
+      const errMsg = translateError(lang, st.errorCode, st.error);
+      if (errMsg && errMsg !== lastToastedVcamErrRef.current) {
+        lastToastedVcamErrRef.current = errMsg;
+        showToast(errMsg);
       }
     }
   };
@@ -401,9 +455,10 @@ export default function App() {
       if (st.filePath) showToast(`${t.savedToast}: ${st.filePath}`);
     } else {
       const st = await window.phonecam.startRecording();
-      if (st.error && st.error !== lastToastedRecErrRef.current) {
-        lastToastedRecErrRef.current = st.error;
-        showToast(st.error);
+      const errMsg = translateError(lang, st.errorCode, st.error);
+      if (errMsg && errMsg !== lastToastedRecErrRef.current) {
+        lastToastedRecErrRef.current = errMsg;
+        showToast(errMsg);
       }
     }
   };
@@ -439,6 +494,10 @@ export default function App() {
     }
   };
 
+  snapshotHandlerRef.current = () => {
+    void handleSnapshot();
+  };
+
   const isConnected =
     (connection.state === 'connected' || connection.state === 'streaming') &&
     capabilities !== null &&
@@ -466,7 +525,9 @@ export default function App() {
         telemetry={telemetry}
         vcamStatus={vcamStatus}
         recordingStatus={recordingStatus}
+        toolsStatus={toolsStatus}
         previewEnabled={previewEnabled}
+        onOpenDiagnostics={() => setDiagnosticsOpen(true)}
         onToggleCamera={() => settings && handleUpdateParams({ videoEnabled: !settings.videoEnabled })}
         onToggleMic={() => settings && handleUpdateParams({ audioEnabled: !settings.audioEnabled })}
         onTogglePreview={handleTogglePreview}
@@ -483,13 +544,23 @@ export default function App() {
           devices={devices}
           connection={connection}
           vcamStatus={vcamStatus}
+          toolsStatus={toolsStatus}
+          toolProgress={toolProgress}
+          appSettings={appSettings}
+          qrInfo={qrInfo}
           installingDriver={installingDriver}
           onRefresh={() => void window.phonecam?.refreshDevices().then(setDevices)}
           onInstallDriver={handleInstallDriver}
+          onDownloadTool={(tool) => void handleDownloadTool(tool)}
+          onOpenDiagnostics={() => setDiagnosticsOpen(true)}
+          onSelectQrIp={(ip) => void window.phonecam?.setQrPairingIp(ip).then(setQrInfo)}
+          onRegenerateQr={() => void window.phonecam?.regenerateQrPairing().then(setQrInfo)}
+          onUpdateAppSettings={(patch) => void handleUpdateAppSettings(patch)}
           onConnectUsb={(serial, pin) => void window.phonecam?.connectUsb(serial, pin)}
-          onConnectWifi={(host, port, pin) => void window.phonecam?.connectWifi(host, port, pin)}
+          onConnectWifi={(host, port, pin, fp) => void window.phonecam?.connectWifi(host, port, pin, fp)}
           onSubmitPin={(pin) => void window.phonecam?.submitPin(pin)}
           onCancelAuth={() => void window.phonecam?.disconnect()}
+          onCancelReconnect={() => void window.phonecam?.cancelReconnect()}
         />
       ) : (
         <main className="flex-1 flex min-h-0 overflow-hidden">
@@ -533,13 +604,29 @@ export default function App() {
             installingDriver={installingDriver}
             onInstallDriver={handleInstallDriver}
             onUninstallDriver={handleUninstallDriver}
+            appSettings={appSettings}
+            onUpdateAppSettings={(patch) => void handleUpdateAppSettings(patch)}
             onOpenMediaFolder={() => void window.phonecam?.openMediaFolder()}
           />
         </main>
       )}
 
+      <DiagnosticsModal
+        lang={lang}
+        open={diagnosticsOpen}
+        toolsStatus={toolsStatus}
+        toolProgress={toolProgress}
+        onClose={() => setDiagnosticsOpen(false)}
+        onDownloadTool={(tool) => void handleDownloadTool(tool)}
+        onExportSuccess={(filePath) => showToast(`${t.diagnosticsExportedToast}: ${filePath}`)}
+        onErrorToast={(msg) => showToast(msg)}
+      />
+
       {toast && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-[#182133] border border-sky-400/40 text-xs text-sky-100 shadow-2xl z-50">
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 px-4 py-2 rounded-xl bg-[#182133] border border-sky-400/40 text-xs text-sky-100 shadow-2xl z-50"
+        >
           {toast}
         </div>
       )}

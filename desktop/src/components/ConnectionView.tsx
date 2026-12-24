@@ -3,27 +3,49 @@ import {
   AlertTriangle,
   CheckCircle2,
   Download,
+  History,
   Lock,
+  QrCode,
   RefreshCw,
+  ShieldCheck,
   Smartphone,
   Usb,
   Wifi,
+  Wrench,
 } from 'lucide-react';
-import { ConnectionStatus, DiscoveredDevice, VirtualCamStatus } from '../types';
-import { Lang, translations } from '../i18n';
+import {
+  AppSettings,
+  ConnectionStatus,
+  DiscoveredDevice,
+  QrPairingInfo,
+  ToolDownloadProgress,
+  ToolsStatus,
+  VirtualCamStatus,
+} from '../types';
+import { Lang, translateError, translations } from '../i18n';
 
 interface ConnectionViewProps {
   lang: Lang;
   devices: DiscoveredDevice[];
   connection: ConnectionStatus;
   vcamStatus: VirtualCamStatus;
+  toolsStatus: ToolsStatus | null;
+  toolProgress: ToolDownloadProgress | null;
+  appSettings: AppSettings | null;
+  qrInfo: QrPairingInfo | null;
   installingDriver: boolean;
   onRefresh: () => void;
   onInstallDriver: () => void;
+  onDownloadTool: (tool: 'adb' | 'ffmpeg') => void;
+  onOpenDiagnostics: () => void;
+  onSelectQrIp: (ip: string) => void;
+  onRegenerateQr: () => void;
+  onUpdateAppSettings: (patch: Partial<AppSettings>) => void;
   onConnectUsb: (serial: string, pin?: string) => void;
-  onConnectWifi: (host: string, port: number, pin?: string) => void;
+  onConnectWifi: (host: string, port: number, pin?: string, expectedFingerprint?: string) => void;
   onSubmitPin: (pin: string) => void;
   onCancelAuth: () => void;
+  onCancelReconnect: () => void;
 }
 
 export const ConnectionView: React.FC<ConnectionViewProps> = ({
@@ -31,13 +53,23 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
   devices,
   connection,
   vcamStatus,
+  toolsStatus,
+  toolProgress,
+  appSettings,
+  qrInfo,
   installingDriver,
   onRefresh,
   onInstallDriver,
+  onDownloadTool,
+  onOpenDiagnostics,
+  onSelectQrIp,
+  onRegenerateQr,
+  onUpdateAppSettings,
   onConnectUsb,
   onConnectWifi,
   onSubmitPin,
   onCancelAuth,
+  onCancelReconnect,
 }) => {
   const t = translations[lang];
   const [manualHost, setManualHost] = useState('');
@@ -84,6 +116,29 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
           </p>
         </div>
 
+        {/* Reconnecting Banner */}
+        {connection.state === 'reconnecting' && (
+          <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/35 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <RefreshCw className="w-5 h-5 text-amber-400 animate-spin shrink-0" />
+              <div>
+                <div className="font-semibold text-sm text-amber-200">
+                  {t.reconnectingTitle} ({connection.targetLabel || ''})
+                </div>
+                <div className="text-xs text-amber-300/80">
+                  {t.reconnectingHint} {connection.reconnectAttempt || 1} / {connection.reconnectMaxAttempts || 5}
+                </div>
+              </div>
+            </div>
+            <button
+              onClick={onCancelReconnect}
+              className="h-9 px-4 rounded-xl bg-[#182133] hover:bg-[#22304a] border border-[#243047] text-slate-200 text-xs font-semibold shrink-0"
+            >
+              {t.cancel}
+            </button>
+          </div>
+        )}
+
         {/* PIN Prompt */}
         {connection.state === 'auth_required' && (
           <div className="p-4 rounded-2xl bg-amber-500/10 border border-amber-500/30 flex flex-col sm:flex-row items-center justify-between gap-4">
@@ -91,7 +146,9 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
               <Lock className="w-5 h-5 text-amber-400 shrink-0" />
               <div>
                 <div className="font-semibold text-sm text-amber-200">{t.pinRequiredTitle}</div>
-                <div className="text-xs text-amber-300/80">{connection.error || t.pinRequiredHint}</div>
+                <div className="text-xs text-amber-300/80">
+                  {translateError(lang, connection.errorCode, connection.error) || t.pinRequiredHint}
+                </div>
               </div>
             </div>
             <form
@@ -125,10 +182,110 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
           </div>
         )}
 
-        {connection.error && connection.state !== 'auth_required' && (
-          <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2.5">
-            <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span>{connection.error}</span>
+        {(connection.errorCode || connection.error) &&
+          connection.state !== 'auth_required' &&
+          connection.state !== 'reconnecting' && (
+            <div className="p-3.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-xs flex items-center gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>{translateError(lang, connection.errorCode, connection.error)}</span>
+            </div>
+          )}
+
+        {/* Missing Helper Tools Banner (ADB / FFmpeg 1-Click SHA-256 Installer) */}
+        {toolsStatus && (!toolsStatus.adb.installed || !toolsStatus.ffmpeg.installed) && (
+          <div className="rounded-2xl p-4 border bg-amber-500/10 border-amber-500/30 flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-3 text-xs">
+              <Wrench className="w-5 h-5 text-amber-400 shrink-0" />
+              <div>
+                <div className="font-semibold text-white text-sm">{t.missingToolsTitle}</div>
+                <div className="text-slate-300 mt-0.5">{t.missingToolsHint}</div>
+                {toolProgress && toolProgress.stage !== 'done' && toolProgress.stage !== 'error' && (
+                  <div className="mt-1.5 text-[11px] font-mono text-sky-300">
+                    {toolProgress.tool.toUpperCase()}:{' '}
+                    {toolProgress.stage === 'verifying'
+                      ? t.stageVerifying
+                      : toolProgress.stage === 'extracting'
+                        ? t.stageExtracting
+                        : `${t.stageDownloading} ${toolProgress.percent}%`}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {!toolsStatus.adb.installed && (
+                <button
+                  disabled={Boolean(toolsStatus.downloading)}
+                  onClick={() => onDownloadTool('adb')}
+                  className="h-8 px-3 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:bg-slate-700 text-slate-950 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t.installAdb}</span>
+                </button>
+              )}
+              {!toolsStatus.ffmpeg.installed && (
+                <button
+                  disabled={Boolean(toolsStatus.downloading)}
+                  onClick={() => onDownloadTool('ffmpeg')}
+                  className="h-8 px-3 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:bg-slate-700 text-slate-950 text-xs font-bold flex items-center gap-1.5"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>{t.installFfmpeg}</span>
+                </button>
+              )}
+              <button
+                onClick={onOpenDiagnostics}
+                className="h-8 px-3 rounded-lg bg-[#182133] hover:bg-[#22304a] border border-[#243047] text-slate-200 text-xs font-semibold"
+              >
+                {t.diagnosticsBtn}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Last Connected Device Quick Bar */}
+        {appSettings?.lastDevice && (
+          <div className="rounded-2xl p-3.5 border bg-[#111827] border-[#243047] flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-8 h-8 rounded-lg bg-sky-500/15 border border-sky-400/30 flex items-center justify-center shrink-0">
+                <History className="w-4 h-4 text-sky-400" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px] text-slate-400">{t.lastDeviceTitle}</div>
+                <div className="text-xs font-semibold text-white truncate">
+                  {appSettings.lastDevice.name} ·{' '}
+                  <span className="font-mono text-slate-400">
+                    {appSettings.lastDevice.transport === 'usb'
+                      ? `USB (${appSettings.lastDevice.serial})`
+                      : `${appSettings.lastDevice.host}:${appSettings.lastDevice.port || 9876}`}
+                  </span>
+                </div>
+              </div>
+            </div>
+            <div className="flex items-center gap-3 shrink-0">
+              <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={appSettings.autoConnectLastDevice}
+                  onChange={(e) => onUpdateAppSettings({ autoConnectLastDevice: e.target.checked })}
+                  className="accent-sky-400 rounded"
+                />
+                <span>{t.autoConnectLaunch}</span>
+              </label>
+              <button
+                disabled={connection.state === 'connecting' || connection.state === 'reconnecting'}
+                onClick={() => {
+                  const last = appSettings.lastDevice!;
+                  if (last.transport === 'usb' && last.serial) {
+                    onConnectUsb(last.serial);
+                  } else if (last.transport === 'wifi' && last.host) {
+                    onConnectWifi(last.host, last.port || 9876, undefined, last.certFingerprint);
+                  }
+                }}
+                className="h-8 px-3.5 rounded-lg bg-sky-500 hover:bg-sky-400 disabled:bg-slate-700 text-slate-950 text-xs font-bold"
+              >
+                {t.connect}
+              </button>
+            </div>
           </div>
         )}
 
@@ -267,14 +424,15 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
                       <div className="text-sm font-semibold text-white flex items-center gap-1.5 truncate">
                         <span>{dev.name}</span>
                         {dev.pinRequired && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+                        {dev.tlsSupported && <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />}
                       </div>
                       <div className="text-xs font-mono text-slate-400">
-                        {dev.host}:{dev.port || 9876} · mDNS
+                        {dev.host}:{dev.port || 9876} · mDNS{dev.tlsSupported ? ' · TLS' : ''}
                       </div>
                     </div>
                     <button
                       disabled={connection.state === 'connecting'}
-                      onClick={() => dev.host && onConnectWifi(dev.host, dev.port || 9876)}
+                      onClick={() => dev.host && onConnectWifi(dev.host, dev.port || 9876, undefined, dev.certFingerprint)}
                       className="h-9 px-4 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:bg-slate-700 text-slate-950 text-xs font-bold shrink-0 transition"
                     >
                       {t.connect}
@@ -313,6 +471,69 @@ export const ConnectionView: React.FC<ConnectionViewProps> = ({
             </form>
           </div>
         </div>
+
+        {/* Reverse QR Wi-Fi Pairing Card (PC displays encrypted QR -> Phone scans & connects) */}
+        {qrInfo && (
+          <div className="rounded-2xl bg-[#111827] border border-[#243047] p-5 flex flex-col sm:flex-row items-center gap-5">
+            <div className="bg-white p-2.5 rounded-xl shadow-lg shrink-0">
+              {qrInfo.qrDataUrl ? (
+                <img
+                  src={qrInfo.qrDataUrl}
+                  alt="PhoneCam QR Pairing"
+                  className="w-36 h-36 block"
+                />
+              ) : (
+                <div className="w-36 h-36 flex items-center justify-center text-slate-900">
+                  <QrCode className="w-12 h-12" />
+                </div>
+              )}
+            </div>
+            <div className="flex-1 space-y-2.5 min-w-0 w-full">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <QrCode className="w-4 h-4 text-sky-400 shrink-0" />
+                  <h2 className="font-semibold text-sm text-white">{t.qrTitle}</h2>
+                </div>
+                <span
+                  className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[10px] font-mono font-semibold flex items-center gap-1 shrink-0"
+                  title={qrInfo.certFingerprint}
+                >
+                  <ShieldCheck className="w-3 h-3" />
+                  TLS · {qrInfo.shortFingerprint.slice(0, 8)}
+                </span>
+              </div>
+              <p className="text-xs text-slate-400 leading-relaxed">{t.qrSubtitle}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                {qrInfo.ips.length > 1 ? (
+                  <select
+                    value={qrInfo.selectedIp}
+                    onChange={(e) => onSelectQrIp(e.target.value)}
+                    aria-label={t.qrAdapterLabel}
+                    className="h-8 px-2.5 rounded-lg bg-[#090D16] border border-[#243047] text-xs font-mono text-sky-300 focus:outline-none focus:border-sky-400"
+                  >
+                    {qrInfo.ips.map((ip) => (
+                      <option key={ip} value={ip}>
+                        {ip}:{qrInfo.port}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <span className="h-8 px-2.5 rounded-lg bg-[#090D16] border border-[#243047] text-xs font-mono text-sky-300 inline-flex items-center">
+                    {qrInfo.selectedIp}:{qrInfo.port}
+                  </span>
+                )}
+                <button
+                  type="button"
+                  onClick={onRegenerateQr}
+                  className="h-8 px-3 rounded-lg bg-[#182133] hover:bg-[#22304a] border border-[#243047] text-slate-200 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>{t.qrRefresh}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

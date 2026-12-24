@@ -22,6 +22,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import {
+  AppSettings,
   CameraCapability,
   CameraPreset,
   CameraSettings,
@@ -30,7 +31,7 @@ import {
   VirtualCamStatus,
 } from '../types';
 import { AudioOutputDevice } from '../hooks/useAudioPlayer';
-import { Lang, translations } from '../i18n';
+import { Lang, translateError, translations } from '../i18n';
 
 export type VcamResolutionPreset =
   | 'auto'
@@ -65,6 +66,8 @@ interface ControlSidebarProps {
   installingDriver: boolean;
   onInstallDriver: () => void;
   onUninstallDriver: () => void;
+  appSettings: AppSettings | null;
+  onUpdateAppSettings: (patch: Partial<AppSettings>) => void;
   // Media Folder (Item 8)
   onOpenMediaFolder: () => void;
 }
@@ -151,6 +154,8 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
   installingDriver,
   onInstallDriver,
   onUninstallDriver,
+  appSettings,
+  onUpdateAppSettings,
   onOpenMediaFolder,
 }) => {
   const t = translations[lang];
@@ -989,7 +994,9 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
               title={t.vcamSection}
               badge={
                 vcamStatus.active
-                  ? `${vcamStatus.width}×${vcamStatus.height}@${vcamStatus.fps}`
+                  ? `${vcamStatus.width}×${vcamStatus.height}@${vcamStatus.fps} · ${
+                      vcamStatus.hwAccelActive ? t.vcamHwAccelBadgeGpu : t.vcamHwAccelBadgeCpu
+                    }`
                   : undefined
               }
             >
@@ -1008,6 +1015,15 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                   </select>
                 </div>
 
+                {appSettings && (
+                  <ToggleRow
+                    label={t.vcamHwAccelToggle}
+                    checked={appSettings.vcamHardwareDecode}
+                    onChange={(v) => onUpdateAppSettings({ vcamHardwareDecode: v })}
+                    icon={<Cpu className="w-3.5 h-3.5 text-sky-400" />}
+                  />
+                )}
+
                 <button
                   onClick={onToggleVcam}
                   disabled={!vcamStatus.driverInstalled && !vcamStatus.active}
@@ -1021,9 +1037,9 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                   <span>{vcamStatus.active ? t.stopVirtualCam : t.startVirtualCam}</span>
                 </button>
 
-                {vcamStatus.error && (
+                {(vcamStatus.errorCode || vcamStatus.error) && (
                   <div className="text-[11px] text-rose-300 bg-rose-500/10 border border-rose-500/30 rounded-lg p-2">
-                    {vcamStatus.error}
+                    {translateError(lang, vcamStatus.errorCode, vcamStatus.error)}
                   </div>
                 )}
 
@@ -1125,6 +1141,13 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
 
                   {/* PC Audio Output Routing (Speakers / Line Out via setSinkId — Item 7) */}
                   <div className="pt-2 border-t border-[#243047] space-y-2">
+                    {appSettings && (
+                      <ToggleRow
+                        label={t.recordAudioToggle}
+                        checked={appSettings.recordAudio}
+                        onChange={(v) => onUpdateAppSettings({ recordAudio: v })}
+                      />
+                    )}
                     <ToggleRow
                       label={t.speakerTest}
                       checked={audioMonitorEnabled}
@@ -1148,6 +1171,39 @@ export const ControlSidebar: React.FC<ControlSidebarProps> = ({
                 </div>
               )}
             </Section>
+
+            {/* App Preferences: Tray, Startup, Auto-Reconnect, Global Hotkeys */}
+            {appSettings && (
+              <Section title={t.appPrefsSection}>
+                <div className="space-y-1.5">
+                  <ToggleRow
+                    label={t.prefAutoReconnect}
+                    checked={appSettings.autoReconnect}
+                    onChange={(v) => onUpdateAppSettings({ autoReconnect: v })}
+                  />
+                  <ToggleRow
+                    label={t.prefMinimizeToTray}
+                    checked={appSettings.minimizeToTray}
+                    onChange={(v) => onUpdateAppSettings({ minimizeToTray: v })}
+                  />
+                  <ToggleRow
+                    label={t.prefStartWithWindows}
+                    checked={appSettings.startWithWindows}
+                    onChange={(v) => onUpdateAppSettings({ startWithWindows: v })}
+                  />
+                  <ToggleRow
+                    label={t.prefHotkeys}
+                    checked={appSettings.hotkeysEnabled}
+                    onChange={(v) => onUpdateAppSettings({ hotkeysEnabled: v })}
+                  />
+                  {appSettings.hotkeysEnabled && (
+                    <div className="px-2.5 py-1.5 rounded-lg bg-[#0B101B] border border-[#1F2A3E] text-[10px] font-mono text-slate-400">
+                      {t.hotkeysSummary}
+                    </div>
+                  )}
+                </div>
+              </Section>
+            )}
 
             {/* Open Media Folder (Item 8) */}
             <button

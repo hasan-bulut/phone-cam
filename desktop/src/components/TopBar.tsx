@@ -14,11 +14,13 @@ import {
   MonitorPlay,
   Moon,
   Power,
+  ShieldCheck,
   Thermometer,
   Usb,
   Video,
   VideoOff,
   Wifi,
+  Wrench,
 } from 'lucide-react';
 import {
   CameraSettings,
@@ -26,6 +28,7 @@ import {
   DeviceCapabilities,
   RecordingStatus,
   TelemetryData,
+  ToolsStatus,
   VirtualCamStatus,
 } from '../types';
 import { Lang, translations } from '../i18n';
@@ -39,7 +42,9 @@ interface TopBarProps {
   telemetry: TelemetryData | null;
   vcamStatus: VirtualCamStatus;
   recordingStatus: RecordingStatus;
+  toolsStatus: ToolsStatus | null;
   previewEnabled: boolean;
+  onOpenDiagnostics: () => void;
   onToggleCamera: () => void;
   onToggleMic: () => void;
   onTogglePreview: () => void;
@@ -59,7 +64,9 @@ export const TopBar: React.FC<TopBarProps> = ({
   telemetry,
   vcamStatus,
   recordingStatus,
+  toolsStatus,
   previewEnabled,
+  onOpenDiagnostics,
   onToggleCamera,
   onToggleMic,
   onTogglePreview,
@@ -111,6 +118,18 @@ export const TopBar: React.FC<TopBarProps> = ({
           <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-semibold font-mono shrink-0">
             {connection.transport === 'usb' ? <Usb className="w-3.5 h-3.5" /> : <Wifi className="w-3.5 h-3.5" />}
             <span>{connection.transport === 'usb' ? 'USB' : 'Wi-Fi'}</span>
+            {connection.encrypted && (
+              <span
+                className="inline-flex items-center gap-0.5 text-emerald-200"
+                title={
+                  connection.tlsFingerprint
+                    ? `${t.tlsEncrypted} (${connection.tlsFingerprint.slice(0, 16)})`
+                    : t.tlsEncrypted
+                }
+              >
+                <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              </span>
+            )}
             {typeof telemetry?.latencyMs === 'number' && (
               <span className="text-emerald-200/90">· {Math.round(telemetry.latencyMs)} ms</span>
             )}
@@ -285,6 +304,17 @@ export const TopBar: React.FC<TopBarProps> = ({
             </button>
           </>
         )}
+
+        <button
+          onClick={onOpenDiagnostics}
+          className="relative h-8 px-2.5 rounded-lg bg-[#182133] hover:bg-[#22304a] text-slate-300 border border-[#243047] text-xs font-semibold flex items-center gap-1"
+          title={t.diagnosticsTitle}
+        >
+          <Wrench className="w-3.5 h-3.5 text-sky-400" />
+          {toolsStatus && (!toolsStatus.adb.installed || !toolsStatus.ffmpeg.installed) && (
+            <span className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-amber-400 border-2 border-[#111827]" />
+          )}
+        </button>
 
         <button
           onClick={onToggleLang}
