@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PhoneCam</string>
+    <string name="subtitle_default">PC Camera &amp; Audio</string>
+
+    <string name="status_stopped">STOPPED</string>
+    <string name="status_live">LIVE</string>
+    <string name="status_audio">AUDIO</string>
+    <string name="status_connected">CONNECTED</string>
+    <string name="status_ready">READY</string>
+
+    <string name="perm_title">Camera &amp; Microphone Permission</string>
+    <string name="perm_body">Grant camera and microphone access to use your phone as a PC webcam and audio source.</string>
+    <string name="perm_grant_btn">Grant Permissions</string>
+    <string name="perm_settings_btn">Open App Settings</string>
+
+    <string name="metric_resolution">Resolution</string>
+    <string name="metric_fps">Frame Rate</string>
+    <string name="metric_bitrate">Bitrate</string>
+    <string name="metric_battery_temp">Battery / Temp</string>
+    <string name="metric_off">Off</string>
+    <string name="metric_audio_only">Audio Only</string>
+    <string name="summary_lenses">%1$d Lenses · %2$s · %3$d FPS</string>
+
+    <string name="connected_pc_label">Connected PC</string>
+    <string name="disconnect_btn">Disconnect</string>
+
+    <string name="wifi_title">Wi-Fi Connection</string>
+    <string name="wifi_subtitle">Auto-discovered on the same network (TLS Encrypted)</string>
+    <string name="wifi_not_connected">Wi-Fi not connected</string>
+    <string name="wifi_ip_copied">IP address copied</string>
+    <string name="refresh_cd">Refresh</string>
+    <string name="copy_cd">Copy</string>
+    <string name="scan_qr_btn">Scan PC QR Code</string>
+
+    <string name="pin_title">Connection PIN Code</string>
+    <string name="pin_disabled">No PIN required</string>
+    <string name="pin_new_cd">Generate new PIN</string>
+
+    <string name="usb_title">USB Cable Connection</string>
+    <string name="usb_hint">Plug in a USB cable and click Connect in the desktop app for lowest-latency 4K/8K streaming.</string>
+
+    <string name="btn_start_service">Start Service</string>
+    <string name="btn_dim">Dim</string>
+    <string name="btn_stop">Stop</string>
+
+    <string name="blackout_audio_live">● Audio Streaming</string>
+    <string name="blackout_ready">PhoneCam Ready</string>
+    <string name="blackout_tap_to_wake">Tap anywhere to wake screen</string>
+
+    <string name="qr_title">Scan PC QR Code</string>
+    <string name="qr_hint">Point your camera at the QR code shown in PhoneCam Desktop.\nTap screen to refocus.</string>
+    <string name="qr_torch_cd">Flashlight</string>
+    <string name="qr_close_cd">Close</string>
+    <string name="qr_opening_camera">Opening camera...</string>
+    <string name="qr_searching">Searching for QR code...</string>
+    <string name="qr_connecting">QR scanned! Connecting to PC (%1$s)...</string>
+    <string name="qr_invalid">This QR code is not a PhoneCam PC pairing code</string>
+    <string name="qr_camera_not_found">Camera not found: %1$s</string>
+    <string name="qr_camera_info_error">Could not read camera info: %1$s</string>
+    <string name="qr_surface_error">Could not prepare camera surface</string>
+    <string name="qr_session_failed">Could not start scanner camera session</string>
+    <string name="qr_session_error">Scanner session error: %1$s</string>
+    <string name="qr_camera_disconnected">Camera disconnected</string>
+    <string name="qr_camera_open_error">Could not open camera (code %1$d)</string>
+    <string name="qr_permission_error">Camera open error: %1$s</string>
+
+    <string name="notif_channel_name">PhoneCam Streaming Service</string>
+    <string name="notif_channel_desc">Streams phone camera and microphone to your PC</string>
+    <string name="notif_ready">PhoneCam ready — waiting for connection</string>
+    <string name="notif_connected">Connected to PC (%1$s)</string>
+    <string name="notif_connected_simple">Connected to PC</string>
+    <string name="notif_streaming_video">Live: %1$d×%2$d · %3$d FPS</string>
+    <string name="notif_streaming_audio">Microphone Streaming Only</string>
+    <string name="notif_active">PhoneCam Active</string>
+    <string name="notif_mic_active">PhoneCam Microphone Active</string>
+    <string name="notif_stop_action">Stop</string>
+
+    <string name="remote_usb">USB Cable</string>
+    <string name="remote_pc">Computer</string>
+    <string name="err_server_start">Could not start streaming server (port %1$d): %2$s</string>
+    <string name="err_no_camera">No usable camera found on this device.</string>
+    <string name="err_stream_start">Could not start video stream</string>
+    <string name="err_audio_permission">Microphone permission not granted. Enable it in phone Settings.</string>
+    <string name="err_audio_start">Could not start phone microphone (may be in use by another app).</string>
+    <string name="err_qr_connect_failed">Could not connect to PC via QR (%1$s). Check Wi-Fi and Windows Firewall.</string>
+    <string name="err_qr_tls_mismatch">Security alert: PC TLS certificate fingerprint did not match QR code.</string>
+    <string name="err_cam_read">Could not read camera (%1$s): %2$s</string>
+    <string name="err_cam_disconnected">Camera disconnected.</string>
+    <string name="err_cam_open_code">Could not open camera (code: %1$d)</string>
+    <string name="err_cam_open_generic">Could not open camera</string>
+    <string name="err_cam_open_timeout">Camera open timed out</string>
+    <string name="err_cam_session_config">Could not start camera session for selected resolution/FPS.</string>
+    <string name="err_cam_session_generic">Camera session error</string>
+</resources>

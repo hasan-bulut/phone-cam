@@ -37,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -45,6 +46,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.phonecam.service.PhoneCamService
 import com.phonecam.service.ServiceUiState
+import com.phonecam.ui.QrScannerOverlay
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.Locale
 
@@ -101,6 +103,7 @@ class MainActivity : ComponentActivity() {
             val svc = serviceFlow.value
             val uiState by (svc?.uiState ?: fallbackState).collectAsState()
             val hasPerm by permissionsGranted
+            var showQrScanner by remember { mutableStateOf(false) }
 
             LaunchedEffect(uiState.screenDim) {
                 val lp = window.attributes
@@ -118,47 +121,67 @@ class MainActivity : ComponentActivity() {
                     onSurface = TextPrimary
                 )
             ) {
-                if (uiState.screenDim) {
-                    BlackoutOverlay(
-                        uiState = uiState,
-                        onWake = { svc?.setScreenDim(false) }
-                    )
-                } else {
-                    PhoneCamScreen(
-                        hasPermission = hasPerm,
-                        uiState = uiState,
-                        onRequestPermission = { checkAndRequestPermissions() },
-                        onOpenAppSettings = {
-                            startActivity(
-                                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                                    data = Uri.fromParts("package", packageName, null)
+                when {
+                    showQrScanner -> {
+                        BackHandler { showQrScanner = false }
+                        QrScannerOverlay(
+                            onScanned = { qr ->
+                                showQrScanner = false
+                                svc?.connectByQr(qr)
+                            },
+                            onCancel = { showQrScanner = false }
+                        )
+                    }
+                    uiState.screenDim -> {
+                        BlackoutOverlay(
+                            uiState = uiState,
+                            onWake = { svc?.setScreenDim(false) }
+                        )
+                    }
+                    else -> {
+                        PhoneCamScreen(
+                            hasPermission = hasPerm,
+                            uiState = uiState,
+                            onRequestPermission = { checkAndRequestPermissions() },
+                            onOpenAppSettings = {
+                                startActivity(
+                                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                        data = Uri.fromParts("package", packageName, null)
+                                    }
+                                )
+                            },
+                            onStartServer = {
+                                startAndBindService()
+                                svc?.ensureServerStarted()
+                            },
+                            onScanQr = {
+                                if (svc != null) {
+                                    svc.prepareForQrScanner { showQrScanner = true }
+                                } else {
+                                    showQrScanner = true
                                 }
-                            )
-                        },
-                        onStartServer = {
-                            startAndBindService()
-                            svc?.ensureServerStarted()
-                        },
-                        onDisconnectClient = { svc?.disconnectClient() },
-                        onRefreshIp = { svc?.refreshNetworkInfo() },
-                        onTogglePin = { svc?.setPinEnabled(it) },
-                        onRegeneratePin = { svc?.regeneratePin() },
-                        onDimScreen = { svc?.setScreenDim(true) },
-                        onStopService = {
-                            if (isBound) {
-                                try {
-                                    unbindService(connection)
-                                } catch (_: Exception) {
+                            },
+                            onDisconnectClient = { svc?.disconnectClient() },
+                            onRefreshIp = { svc?.refreshNetworkInfo() },
+                            onTogglePin = { svc?.setPinEnabled(it) },
+                            onRegeneratePin = { svc?.regeneratePin() },
+                            onDimScreen = { svc?.setScreenDim(true) },
+                            onStopService = {
+                                if (isBound) {
+                                    try {
+                                        unbindService(connection)
+                                    } catch (_: Exception) {
+                                    }
+                                    isBound = false
                                 }
-                                isBound = false
+                                val stop = Intent(this, PhoneCamService::class.java).apply {
+                                    action = PhoneCamService.ACTION_STOP
+                                }
+                                startService(stop)
+                                finish()
                             }
-                            val stop = Intent(this, PhoneCamService::class.java).apply {
-                                action = PhoneCamService.ACTION_STOP
-                            }
-                            startService(stop)
-                            finish()
-                        }
-                    )
+                        )
+                    }
                 }
             }
         }
@@ -259,8 +282,8 @@ private fun BlackoutOverlay(
                     uiState.streaming && uiState.settings.videoEnabled ->
                         "● ${formatFriendlyResolution(uiState.settings.width, uiState.settings.height)} · ${uiState.actualFps.toInt()} FPS"
                     uiState.streaming && uiState.settings.audioEnabled ->
-                        "● Ses Yayında"
-                    else -> "PhoneCam Hazır"
+                        stringResource(R.string.blackout_audio_live)
+                    else -> stringResource(R.string.blackout_ready)
                 },
                 color = Color(0xFF334155),
                 fontSize = 13.sp,
@@ -269,7 +292,7 @@ private fun BlackoutOverlay(
             )
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Ekranı açmak için dokunun",
+                text = stringResource(R.string.blackout_tap_to_wake),
                 color = Color(0xFF1E293B),
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -286,6 +309,7 @@ private fun PhoneCamScreen(
     onRequestPermission: () -> Unit,
     onOpenAppSettings: () -> Unit,
     onStartServer: () -> Unit,
+    onScanQr: () -> Unit,
     onDisconnectClient: () -> Unit,
     onRefreshIp: () -> Unit,
     onTogglePin: (Boolean) -> Unit,
@@ -332,7 +356,7 @@ private fun PhoneCamScreen(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "PhoneCam",
+                        text = stringResource(R.string.app_name),
                         fontSize = 21.sp,
                         fontWeight = FontWeight.Bold,
                         color = TextPrimary,
@@ -340,7 +364,7 @@ private fun PhoneCamScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = uiState.capabilities?.device?.displayName ?: "PC Kamera & Ses",
+                        text = uiState.capabilities?.device?.displayName ?: stringResource(R.string.subtitle_default),
                         fontSize = 12.sp,
                         color = TextMuted,
                         maxLines = 1,
@@ -354,13 +378,13 @@ private fun PhoneCamScreen(
                 SectionCard {
                     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Text(
-                            text = "Kamera ve Mikrofon İzni",
+                            text = stringResource(R.string.perm_title),
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 15.sp,
                             color = TextPrimary
                         )
                         Text(
-                            text = "Telefonu bilgisayarda kamera ve ses kaynağı olarak kullanmak için izin verin.",
+                            text = stringResource(R.string.perm_body),
                             color = TextMuted,
                             fontSize = 13.sp,
                             lineHeight = 18.sp
@@ -373,7 +397,7 @@ private fun PhoneCamScreen(
                             shape = RoundedCornerShape(12.dp)
                         ) {
                             Text(
-                                text = "İzinleri Ver",
+                                text = stringResource(R.string.perm_grant_btn),
                                 maxLines = 1,
                                 softWrap = false,
                                 fontWeight = FontWeight.SemiBold
@@ -388,7 +412,7 @@ private fun PhoneCamScreen(
                             border = BorderStroke(1.dp, CardBorder)
                         ) {
                             Text(
-                                text = "Uygulama Ayarlarını Aç",
+                                text = stringResource(R.string.perm_settings_btn),
                                 maxLines = 1,
                                 softWrap = false,
                                 fontSize = 12.5.sp
@@ -408,15 +432,15 @@ private fun PhoneCamScreen(
                     ) {
                         MetricCard(
                             modifier = Modifier.weight(1f),
-                            label = "Çözünürlük",
-                            value = if (!uiState.settings.videoEnabled) "Kapalı"
+                            label = stringResource(R.string.metric_resolution),
+                            value = if (!uiState.settings.videoEnabled) stringResource(R.string.metric_off)
                             else "${uiState.settings.width}×${uiState.settings.height}",
                             accent = if (uiState.settings.videoEnabled) AccentBlue else TextMuted
                         )
                         MetricCard(
                             modifier = Modifier.weight(1f),
-                            label = "Kare Hızı",
-                            value = if (!uiState.settings.videoEnabled) "Sadece Ses"
+                            label = stringResource(R.string.metric_fps),
+                            value = if (!uiState.settings.videoEnabled) stringResource(R.string.metric_audio_only)
                             else if (uiState.streaming && uiState.actualFps > 0f)
                                 String.format(Locale.US, "%.1f / %d FPS", uiState.actualFps, uiState.settings.fps)
                             else "${uiState.settings.fps} FPS",
@@ -430,7 +454,7 @@ private fun PhoneCamScreen(
                     ) {
                         MetricCard(
                             modifier = Modifier.weight(1f),
-                            label = "Bit Hızı",
+                            label = stringResource(R.string.metric_bitrate),
                             value = if (!uiState.settings.videoEnabled) "48 kHz PCM"
                             else if (uiState.streaming && uiState.bitrateMbps > 0f)
                                 String.format(Locale.US, "%.1f Mbps", uiState.bitrateMbps)
@@ -439,8 +463,8 @@ private fun PhoneCamScreen(
                         )
                         MetricCard(
                             modifier = Modifier.weight(1f),
-                            label = "Pil / Sıcaklık",
-                            value = String.format(Locale.US, "%%%d · %.1f°C", uiState.batteryPercent, uiState.batteryTempC),
+                            label = stringResource(R.string.metric_battery_temp),
+                            value = String.format(Locale.US, "%d%% · %.1f°C", uiState.batteryPercent, uiState.batteryTempC),
                             accent = if (uiState.batteryTempC >= 43f) AccentRed
                             else if (uiState.batteryTempC >= 39f) AccentAmber
                             else AccentGreen
@@ -452,6 +476,7 @@ private fun PhoneCamScreen(
                         val maxProf = caps.cameras.flatMap { it.videoProfiles }
                             .maxByOrNull { it.width.toLong() * it.height.toLong() }
                         val maxFpsAll = caps.cameras.flatMap { it.videoProfiles }.flatMap { it.fpsList }.maxOrNull() ?: 30
+                        val maxResLabel = if (maxProf != null) formatFriendlyResolution(maxProf.width, maxProf.height) else "-"
                         Surface(
                             color = SurfaceSub,
                             shape = RoundedCornerShape(10.dp),
@@ -465,9 +490,7 @@ private fun PhoneCamScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 Text(
-                                    text = "${caps.cameras.size} Lens · ${
-                                        if (maxProf != null) formatFriendlyResolution(maxProf.width, maxProf.height) else "-"
-                                    } · ${maxFpsAll} FPS",
+                                    text = stringResource(R.string.summary_lenses, caps.cameras.size, maxResLabel, maxFpsAll),
                                     fontSize = 11.sp,
                                     color = TextMuted,
                                     maxLines = 1,
@@ -495,13 +518,21 @@ private fun PhoneCamScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Bağlı Bilgisayar",
-                                    fontSize = 11.sp,
-                                    color = TextMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.connected_pc_label),
+                                        fontSize = 11.sp,
+                                        color = TextMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (uiState.connectionEncrypted) {
+                                        TlsChip("TLS")
+                                    }
+                                }
                                 Text(
                                     text = uiState.clientAddress,
                                     fontSize = 13.sp,
@@ -526,7 +557,7 @@ private fun PhoneCamScreen(
                                 )
                                 Spacer(Modifier.width(5.dp))
                                 Text(
-                                    text = "Kes",
+                                    text = stringResource(R.string.disconnect_btn),
                                     fontSize = 12.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
@@ -548,16 +579,24 @@ private fun PhoneCamScreen(
                     ) {
                         IconBadge(icon = Icons.Default.Wifi, tint = AccentBlue)
                         Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.wifi_title),
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                    color = TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (uiState.tlsFingerprint.isNotEmpty()) {
+                                    TlsChip("TLS · ${uiState.tlsFingerprint.take(8)}")
+                                }
+                            }
                             Text(
-                                text = "Wi-Fi Bağlantısı",
-                                fontWeight = FontWeight.SemiBold,
-                                fontSize = 15.sp,
-                                color = TextPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "Aynı ağda otomatik algılanır",
+                                text = stringResource(R.string.wifi_subtitle),
                                 fontSize = 11.5.sp,
                                 color = TextMuted,
                                 maxLines = 1,
@@ -570,14 +609,18 @@ private fun PhoneCamScreen(
                         ) {
                             Icon(
                                 Icons.Default.Refresh,
-                                contentDescription = "Yenile",
+                                contentDescription = stringResource(R.string.refresh_cd),
                                 tint = TextMuted,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
                     }
 
-                    val endpoint = if (uiState.wifiIp == "0.0.0.0") "Wi-Fi bağlı değil" else "${uiState.wifiIp}:${uiState.port}"
+                    val endpoint = if (uiState.wifiIp == "0.0.0.0") {
+                        stringResource(R.string.wifi_not_connected)
+                    } else {
+                        "${uiState.wifiIp}:${uiState.port}"
+                    }
                     Surface(
                         color = SurfaceSub,
                         shape = RoundedCornerShape(12.dp),
@@ -612,19 +655,51 @@ private fun PhoneCamScreen(
                                     onClick = {
                                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         cm.setPrimaryClip(ClipData.newPlainText("PhoneCam IP", endpoint))
-                                        Toast.makeText(context, "IP kopyalandı", Toast.LENGTH_SHORT).show()
+                                        Toast.makeText(
+                                            context,
+                                            context.getString(R.string.wifi_ip_copied),
+                                            Toast.LENGTH_SHORT
+                                        ).show()
                                     },
                                     modifier = Modifier.size(34.dp)
                                 ) {
                                     Icon(
                                         Icons.Default.ContentCopy,
-                                        contentDescription = "Kopyala",
+                                        contentDescription = stringResource(R.string.copy_cd),
                                         tint = TextMuted,
                                         modifier = Modifier.size(17.dp)
                                     )
                                 }
                             }
                         }
+                    }
+
+                    // Reverse QR Pairing CTA
+                    Button(
+                        onClick = onScanQr,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AccentBlue.copy(alpha = 0.18f),
+                            contentColor = AccentBlue
+                        ),
+                        border = BorderStroke(1.dp, AccentBlue.copy(alpha = 0.45f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(44.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.QrCodeScanner,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.scan_qr_btn),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
 
                     HorizontalDivider(color = CardBorder)
@@ -636,7 +711,7 @@ private fun PhoneCamScreen(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "Bağlantı PIN Şifresi",
+                                text = stringResource(R.string.pin_title),
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.Medium,
                                 color = TextPrimary,
@@ -644,7 +719,7 @@ private fun PhoneCamScreen(
                                 overflow = TextOverflow.Ellipsis
                             )
                             Text(
-                                text = if (uiState.pinEnabled) uiState.pinCode else "Şifresiz bağlantı",
+                                text = if (uiState.pinEnabled) uiState.pinCode else stringResource(R.string.pin_disabled),
                                 fontSize = 12.sp,
                                 fontWeight = if (uiState.pinEnabled) FontWeight.Bold else FontWeight.Normal,
                                 color = if (uiState.pinEnabled) AccentAmber else TextMuted,
@@ -660,7 +735,7 @@ private fun PhoneCamScreen(
                             ) {
                                 Icon(
                                     Icons.Default.Refresh,
-                                    contentDescription = "Yeni PIN",
+                                    contentDescription = stringResource(R.string.pin_new_cd),
                                     tint = AccentAmber,
                                     modifier = Modifier.size(19.dp)
                                 )
@@ -683,7 +758,7 @@ private fun PhoneCamScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Text(
-                            text = "USB Kablo Bağlantısı",
+                            text = stringResource(R.string.usb_title),
                             fontWeight = FontWeight.SemiBold,
                             fontSize = 14.5.sp,
                             color = TextPrimary,
@@ -691,7 +766,7 @@ private fun PhoneCamScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "En düşük gecikmeli 8K/4K görüntü için USB kabloyla bağlayıp bilgisayar uygulamasından Bağlan'a tıklayın.",
+                            text = stringResource(R.string.usb_hint),
                             fontSize = 12.sp,
                             color = TextMuted,
                             lineHeight = 16.5.sp
@@ -749,7 +824,7 @@ private fun PhoneCamScreen(
                     )
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "Servisi Başlat",
+                        text = stringResource(R.string.btn_start_service),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
@@ -777,7 +852,7 @@ private fun PhoneCamScreen(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "Karart",
+                            text = stringResource(R.string.btn_dim),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -801,7 +876,7 @@ private fun PhoneCamScreen(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "Kapat",
+                            text = stringResource(R.string.btn_stop),
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,
@@ -811,6 +886,37 @@ private fun PhoneCamScreen(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TlsChip(label: String) {
+    Surface(
+        color = AccentGreen.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(999.dp),
+        border = BorderStroke(1.dp, AccentGreen.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Icon(
+                Icons.Default.Lock,
+                contentDescription = null,
+                tint = AccentGreen,
+                modifier = Modifier.size(10.dp)
+            )
+            Text(
+                text = label,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                color = AccentGreen,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
@@ -846,11 +952,11 @@ private fun IconBadge(icon: ImageVector, tint: Color) {
 @Composable
 private fun StatusBadge(uiState: ServiceUiState) {
     val (bg, dot, label) = when {
-        !uiState.serverRunning -> Triple(Color(0xFF3B1219), AccentRed, "DURDU")
-        uiState.streaming && uiState.settings.videoEnabled -> Triple(Color(0xFF064E3B), AccentGreen, "YAYINDA")
-        uiState.streaming -> Triple(Color(0xFF422006), AccentAmber, "SES")
-        uiState.clientConnected -> Triple(Color(0xFF0C4A6E), AccentBlue, "BAĞLI")
-        else -> Triple(Color(0xFF1E293B), TextMuted, "HAZIR")
+        !uiState.serverRunning -> Triple(Color(0xFF3B1219), AccentRed, stringResource(R.string.status_stopped))
+        uiState.streaming && uiState.settings.videoEnabled -> Triple(Color(0xFF064E3B), AccentGreen, stringResource(R.string.status_live))
+        uiState.streaming -> Triple(Color(0xFF422006), AccentAmber, stringResource(R.string.status_audio))
+        uiState.clientConnected -> Triple(Color(0xFF0C4A6E), AccentBlue, stringResource(R.string.status_connected))
+        else -> Triple(Color(0xFF1E293B), TextMuted, stringResource(R.string.status_ready))
     }
     Surface(
         color = bg,

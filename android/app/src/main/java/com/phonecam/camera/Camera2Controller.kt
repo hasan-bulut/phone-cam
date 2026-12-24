@@ -22,6 +22,7 @@ import android.util.Range
 import android.util.Rational
 import android.util.Size
 import android.view.Surface
+import com.phonecam.R
 import com.phonecam.protocol.CameraCapability
 import com.phonecam.protocol.CameraSettings
 import java.util.concurrent.CountDownLatch
@@ -177,7 +178,7 @@ class Camera2Controller(
         val logicalChars = try {
             cameraManager.getCameraCharacteristics(openDeviceId)
         } catch (e: Exception) {
-            onError("CAMERA_CHAR_ERROR", "Kamera okunamadı ($openDeviceId): ${e.message}")
+            onError("CAMERA_CHAR_ERROR", context.getString(R.string.err_cam_read, openDeviceId, e.message ?: ""))
             return false
         }
         val targetChars = if (forcedPhysId != null) {
@@ -217,10 +218,10 @@ class Camera2Controller(
                             cameraDevice = null
                             captureSession = null
                         }
-                        openError.set("Kamera bağlantısı kesildi")
+                        openError.set(context.getString(R.string.err_cam_disconnected))
                         openLatch.countDown()
                         if (!openAborted.get() && openErrorReported.compareAndSet(false, true)) {
-                            onError("CAMERA_DISCONNECTED", "Kamera bağlantısı kesildi.")
+                            onError("CAMERA_DISCONNECTED", context.getString(R.string.err_cam_disconnected))
                         }
                     }
 
@@ -231,24 +232,25 @@ class Camera2Controller(
                             cameraDevice = null
                             captureSession = null
                         }
-                        openError.set("Kamera açılış hatası ($error)")
+                        val errMsg = context.getString(R.string.err_cam_open_code, error)
+                        openError.set(errMsg)
                         openLatch.countDown()
                         if (!openAborted.get() && openErrorReported.compareAndSet(false, true)) {
-                            onError("CAMERA_OPEN_ERROR", "Kamera açılamadı (kod: $error)")
+                            onError("CAMERA_OPEN_ERROR", errMsg)
                         }
                     }
                 },
                 bgHandler
             )
         } catch (e: Exception) {
-            onError("CAMERA_OPEN_EXCEPTION", e.message ?: "Kamera açılamadı")
+            onError("CAMERA_OPEN_EXCEPTION", e.message ?: context.getString(R.string.err_cam_open_generic))
             return false
         }
 
         if (!openLatch.await(4, TimeUnit.SECONDS) || cameraDevice == null) {
             openAborted.set(true)
             if (openErrorReported.compareAndSet(false, true)) {
-                onError("CAMERA_OPEN_TIMEOUT", openError.get() ?: "Kamera açılışı zaman aşımına uğradı")
+                onError("CAMERA_OPEN_TIMEOUT", openError.get() ?: context.getString(R.string.err_cam_open_timeout))
             }
             return false
         }
@@ -608,7 +610,7 @@ class Camera2Controller(
                 configured.set(false)
                 sessionLatch.countDown()
                 if (reportErrors) {
-                    onError("SESSION_CONFIG_FAILED", "Seçilen çözünürlük/FPS için kamera oturumu başlatılamadı.")
+                    onError("SESSION_CONFIG_FAILED", context.getString(R.string.err_cam_session_config))
                 }
             }
         }
@@ -657,7 +659,7 @@ class Camera2Controller(
             }
         } catch (e: Exception) {
             if (reportErrors) {
-                onError("SESSION_EXCEPTION", e.message ?: "Kamera oturumu hatası")
+                onError("SESSION_EXCEPTION", e.message ?: context.getString(R.string.err_cam_session_generic))
             }
             return false
         }

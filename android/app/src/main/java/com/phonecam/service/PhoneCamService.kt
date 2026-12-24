@@ -22,6 +22,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.phonecam.MainActivity
+import com.phonecam.R
 import com.phonecam.camera.Camera2Controller
 import com.phonecam.camera.CapabilityScanner
 import com.phonecam.encoder.AudioStreamer
@@ -31,9 +32,11 @@ import com.phonecam.network.NsdAdvertiser
 import com.phonecam.network.PacketWriter
 import com.phonecam.network.StreamServer
 import com.phonecam.network.StreamServerListener
+import com.phonecam.network.TlsHelper
 import com.phonecam.protocol.CameraSettings
 import com.phonecam.protocol.DeviceCapabilities
 import com.phonecam.protocol.TelemetryData
+import com.phonecam.ui.ScannedPcQr
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -45,16 +48,20 @@ import java.net.NetworkInterface
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.security.cert.CertificateException
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import javax.net.ssl.SSLContext
 import kotlin.math.abs
 
 data class ServiceUiState(
     val serverRunning: Boolean = false,
     val clientConnected: Boolean = false,
     val clientAddress: String = "",
+    val connectionEncrypted: Boolean = false,
+    val tlsFingerprint: String = "",
     val streaming: Boolean = false,
     val wifiIp: String = "0.0.0.0",
     val port: Int = StreamServer.DEFAULT_PORT,
@@ -94,7 +101,14 @@ class PhoneCamService : Service(), StreamServerListener {
     private lateinit var cameraController: Camera2Controller
     private lateinit var nsdAdvertiser: NsdAdvertiser
     private lateinit var sysCameraManager: CameraManager
+    private lateinit var tlsHelper: TlsHelper
     private var streamServer: StreamServer? = null
+
+    @Volatile
+    private var serverSslContext: SSLContext? = null
+
+    @Volatile
+    private var serverTlsFingerprint: String = ""
 
     private var videoEncoder: VideoEncoder? = null
     private var glSurfaceBridge: GlVideoSurfaceBridge? = null
@@ -125,6 +139,7 @@ class PhoneCamService : Service(), StreamServerListener {
         sysCameraManager = getSystemService(Context.CAMERA_SERVICE) as CameraManager
         capabilityScanner = CapabilityScanner(this)
         nsdAdvertiser = NsdAdvertiser(this)
+        tlsHelper = TlsHelper(this)
         cameraController = Camera2Controller(this) { code, msg ->
             sendError(code, msg)
             _uiState.update { it.copy(lastError = msg) }
@@ -164,7 +179,7 @@ class PhoneCamService : Service(), StreamServerListener {
                 return START_NOT_STICKY
             }
             else -> {
-                if (!startForegroundCompat("PhoneCam hazır — bağlantı bekleniyor")) {
+                if (!startForegroundCompat(getString(R.string.notif_ready))) {
                     Log.w(TAG, "Cannot start foreground service without camera/mic permissions on Android 14+")
                     stopSelf()
                     return START_NOT_STICKY
@@ -236,24 +251,106 @@ class PhoneCamService : Service(), StreamServerListener {
                 )
             }
 
-            val server = StreamServer(StreamServer.DEFAULT_PORT, this)
+            val server = StreamServer(
+                port = StreamServer.DEFAULT_PORT,
+                listener = this,
+                sslContextProvider = { ensureServerTlsContext() },
+                usbLabel = getString(R.string.remote_usb),
+                pcLabel = getString(R.string.remote_pc)
+            )
             streamServer = server
             server.start()
 
-            // Run heavy Camera2 + MediaCodec hardware probing off the main thread to prevent ANR on launch
+            // Run TLS key loading + Camera2/MediaCodec probing off the main thread to prevent ANR on launch
             scope.launch(Dispatchers.IO) {
+                ensureServerTlsContext()
                 val caps = getOrScanCapabilities()
                 if (_uiState.value.serverRunning) {
                     nsdAdvertiser.start(
                         port = StreamServer.DEFAULT_PORT,
                         displayName = caps.device.displayName,
-                        pinRequired = _uiState.value.pinEnabled
+                        pinRequired = _uiState.value.pinEnabled,
+                        tlsFingerprint = serverTlsFingerprint.ifEmpty { null }
                     )
                 }
             }
 
             startTelemetryLoop()
         }
+    }
+
+    private fun ensureServerTlsContext(): SSLContext? {
+        serverSslContext?.let { return it }
+        val pair = tlsHelper.getOrCreateServerTls() ?: return null
+        serverSslContext = pair.first
+        serverTlsFingerprint = pair.second
+        _uiState.update { it.copy(tlsFingerprint = pair.second.take(16)) }
+        return pair.first
+    }
+
+    fun prepareForQrScanner(onReady: () -> Unit) {
+        if (!_uiState.value.streaming && videoEncoder == null) {
+            onReady()
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            synchronized(streamLock) {
+                if (videoEncoder != null) {
+                    stopVideoLocked()
+                    val nowStreaming = audioStreamer != null
+                    if (!nowStreaming) releaseWakeLock()
+                    _uiState.update {
+                        it.copy(
+                            streaming = nowStreaming,
+                            actualFps = 0f,
+                            bitrateMbps = 0f
+                        )
+                    }
+                    updateStreamNotification(_uiState.value.settings, nowStreaming)
+                    sendStateSync()
+                }
+            }
+            withContext(Dispatchers.Main) {
+                onReady()
+            }
+        }
+    }
+
+    fun connectByQr(qr: ScannedPcQr) {
+        ensureServerStarted()
+        val srv = streamServer ?: return
+        _uiState.update { it.copy(lastError = null) }
+        scope.launch(Dispatchers.IO) {
+            val caps = getOrScanCapabilities()
+            val deviceName = caps.device.displayName.ifBlank { Build.MODEL }
+            val result = srv.connectReverse(
+                hosts = qr.hosts,
+                port = qr.port,
+                token = qr.token,
+                expectedFingerprint = qr.certFingerprint,
+                deviceName = deviceName
+            )
+            result.onFailure { err ->
+                val isCertMismatch = isCertificateMismatch(err)
+                val msg = if (isCertMismatch) {
+                    getString(R.string.err_qr_tls_mismatch)
+                } else {
+                    getString(R.string.err_qr_connect_failed, qr.primaryHost)
+                }
+                Log.w(TAG, "QR reverse connect failed: ${err.message}")
+                _uiState.update { it.copy(lastError = msg) }
+            }
+        }
+    }
+
+    private fun isCertificateMismatch(err: Throwable?): Boolean {
+        var cur: Throwable? = err
+        while (cur != null) {
+            if (cur is CertificateException) return true
+            if (cur.message?.contains("TLS fingerprint mismatch", ignoreCase = true) == true) return true
+            cur = cur.cause
+        }
+        return false
     }
 
     fun refreshNetworkInfo() {
@@ -288,7 +385,12 @@ class PhoneCamService : Service(), StreamServerListener {
         _uiState.update { it.copy(pinEnabled = enabled, pinCode = code) }
         val caps = _uiState.value.capabilities
         if (_uiState.value.serverRunning && caps != null) {
-            nsdAdvertiser.start(StreamServer.DEFAULT_PORT, caps.device.displayName, enabled)
+            nsdAdvertiser.start(
+                StreamServer.DEFAULT_PORT,
+                caps.device.displayName,
+                enabled,
+                serverTlsFingerprint.ifEmpty { null }
+            )
         }
     }
 
@@ -297,7 +399,12 @@ class PhoneCamService : Service(), StreamServerListener {
         _uiState.update { it.copy(pinEnabled = true, pinCode = code) }
         val caps = _uiState.value.capabilities
         if (_uiState.value.serverRunning && caps != null) {
-            nsdAdvertiser.start(StreamServer.DEFAULT_PORT, caps.device.displayName, true)
+            nsdAdvertiser.start(
+                StreamServer.DEFAULT_PORT,
+                caps.device.displayName,
+                true,
+                serverTlsFingerprint.ifEmpty { null }
+            )
         }
     }
 
@@ -310,29 +417,35 @@ class PhoneCamService : Service(), StreamServerListener {
         streamServer?.disconnectClient()
     }
 
-    override fun onServerError(message: String) {
+    override fun onServerError(port: Int, message: String) {
         nsdAdvertiser.stop()
-        _uiState.update { it.copy(serverRunning = false, lastError = message) }
+        _uiState.update {
+            it.copy(
+                serverRunning = false,
+                lastError = getString(R.string.err_server_start, port, message)
+            )
+        }
     }
 
-    override fun onClientConnected(remoteAddress: String) {
+    override fun onClientConnected(remoteAddress: String, encrypted: Boolean, preAuthenticated: Boolean) {
         sessionGen.incrementAndGet()
         failedPinAttempts.set(0)
         authenticated = false
         // Always stop any leftover stream from a superseded TCP session before greeting the new client
         stopStreamingInternal()
-        authenticated = !_uiState.value.pinEnabled
+        authenticated = preAuthenticated || !_uiState.value.pinEnabled
         _uiState.update {
             it.copy(
                 clientConnected = true,
                 clientAddress = remoteAddress,
+                connectionEncrypted = encrypted,
                 streaming = false,
                 actualFps = 0f,
                 bitrateMbps = 0f,
                 lastError = null
             )
         }
-        updateNotification("Bilgisayara bağlı ($remoteAddress)")
+        updateNotification(getString(R.string.notif_connected, remoteAddress))
     }
 
     override fun onClientDisconnected() {
@@ -343,12 +456,13 @@ class PhoneCamService : Service(), StreamServerListener {
             it.copy(
                 clientConnected = false,
                 clientAddress = "",
+                connectionEncrypted = false,
                 streaming = false,
                 actualFps = 0f,
                 bitrateMbps = 0f
             )
         }
-        updateNotification("PhoneCam hazır — bağlantı bekleniyor")
+        updateNotification(getString(R.string.notif_ready))
     }
 
     override fun onControlMessage(json: JSONObject, writer: PacketWriter) {
@@ -543,7 +657,7 @@ class PhoneCamService : Service(), StreamServerListener {
             stopStreamingInternal()
 
             val settings = sanitizeSettings(requested)
-            refreshForegroundTypeIfNeeded("PhoneCam Aktif")
+            refreshForegroundTypeIfNeeded(getString(R.string.notif_active))
             if (settings.videoEnabled) {
                 startVideoLocked(settings)
             } else {
@@ -577,7 +691,7 @@ class PhoneCamService : Service(), StreamServerListener {
         val camCap = caps.cameras.firstOrNull { it.id == settings.cameraId }
             ?: caps.cameras.firstOrNull()
             ?: run {
-                sendError("NO_CAMERA", "Telefonda kullanılabilir kamera bulunamadı.")
+                sendError("NO_CAMERA", getString(R.string.err_no_camera))
                 return
             }
 
@@ -657,7 +771,7 @@ class PhoneCamService : Service(), StreamServerListener {
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start video: ${e.message}", e)
-            sendError("STREAM_START_FAILED", e.message ?: "Video yayını başlatılamadı")
+            sendError("STREAM_START_FAILED", e.message ?: getString(R.string.err_stream_start))
             stopVideoLocked()
         }
     }
@@ -672,11 +786,11 @@ class PhoneCamService : Service(), StreamServerListener {
 
     private fun updateStreamNotification(settings: CameraSettings, nowStreaming: Boolean) {
         val text = when {
-            videoEncoder != null -> "Yayında: ${settings.width}×${settings.height} · ${settings.fps} FPS"
-            audioStreamer != null -> "Yalnızca Mikrofon Yayında"
-            nowStreaming -> "PhoneCam Aktif"
-            _uiState.value.clientConnected -> "Bilgisayara bağlı"
-            else -> "PhoneCam hazır — bağlantı bekleniyor"
+            videoEncoder != null -> getString(R.string.notif_streaming_video, settings.width, settings.height, settings.fps)
+            audioStreamer != null -> getString(R.string.notif_streaming_audio)
+            nowStreaming -> getString(R.string.notif_active)
+            _uiState.value.clientConnected -> getString(R.string.notif_connected_simple)
+            else -> getString(R.string.notif_ready)
         }
         updateNotification(text)
     }
@@ -692,10 +806,10 @@ class PhoneCamService : Service(), StreamServerListener {
             ) == PackageManager.PERMISSION_GRANTED
             if (!hasAudioPerm) {
                 Log.w(TAG, "RECORD_AUDIO permission not granted; skipping audio stream")
-                sendError("AUDIO_PERMISSION_DENIED", "Mikrofon izni verilmemiş. Telefon ayarlarından izin verin.")
+                sendError("AUDIO_PERMISSION_DENIED", getString(R.string.err_audio_permission))
                 return
             }
-            refreshForegroundTypeIfNeeded("PhoneCam Mikrofon Aktif")
+            refreshForegroundTypeIfNeeded(getString(R.string.notif_mic_active))
             val streamer = AudioStreamer(
                 sourceKey = settings.audioSource,
                 channels = settings.audioChannels,
@@ -709,7 +823,7 @@ class PhoneCamService : Service(), StreamServerListener {
                 audioStreamer = streamer
             } else {
                 Log.w(TAG, "AudioStreamer could not start")
-                sendError("AUDIO_START_FAILED", "Telefon mikrofonu başlatılamadı (başka bir uygulama kullanıyor olabilir).")
+                sendError("AUDIO_START_FAILED", getString(R.string.err_audio_start))
             }
         }
     }
@@ -821,7 +935,8 @@ class PhoneCamService : Service(), StreamServerListener {
                             nsdAdvertiser.start(
                                 port = StreamServer.DEFAULT_PORT,
                                 displayName = caps.device.displayName,
-                                pinRequired = _uiState.value.pinEnabled
+                                pinRequired = _uiState.value.pinEnabled,
+                                tlsFingerprint = serverTlsFingerprint.ifEmpty { null }
                             )
                         }
                     }
@@ -950,10 +1065,10 @@ class PhoneCamService : Service(), StreamServerListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "PhoneCam Yayın Servisi",
+                getString(R.string.notif_channel_name),
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Telefon kamerasının ve mikrofonunun bilgisayara aktarımı"
+                description = getString(R.string.notif_channel_desc)
             }
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.createNotificationChannel(channel)
@@ -974,12 +1089,12 @@ class PhoneCamService : Service(), StreamServerListener {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("PhoneCam")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setOngoing(true)
             .setContentIntent(pendingOpen)
-            .addAction(android.R.drawable.ic_media_pause, "Kapat", pendingStop)
+            .addAction(android.R.drawable.ic_media_pause, getString(R.string.notif_stop_action), pendingStop)
             .build()
     }
 

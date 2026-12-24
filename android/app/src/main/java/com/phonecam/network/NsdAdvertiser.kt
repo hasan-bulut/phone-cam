@@ -12,7 +12,12 @@ class NsdAdvertiser(context: Context) {
         const val SERVICE_TYPE = "_phonecam._tcp."
     }
 
-    private data class PendingConfig(val port: Int, val displayName: String, val pinRequired: Boolean)
+    private data class PendingConfig(
+        val port: Int,
+        val displayName: String,
+        val pinRequired: Boolean,
+        val tlsFingerprint: String? = null
+    )
 
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as NsdManager
     private val lock = Any()
@@ -23,9 +28,9 @@ class NsdAdvertiser(context: Context) {
 
     private enum class State { IDLE, REGISTERING, REGISTERED, UNREGISTERING }
 
-    fun start(port: Int, displayName: String, pinRequired: Boolean) {
+    fun start(port: Int, displayName: String, pinRequired: Boolean, tlsFingerprint: String? = null) {
         synchronized(lock) {
-            val cfg = PendingConfig(port, displayName, pinRequired)
+            val cfg = PendingConfig(port, displayName, pinRequired, tlsFingerprint)
             stopRequested = false
             when (state) {
                 State.IDLE -> registerLocked(cfg)
@@ -71,6 +76,10 @@ class NsdAdvertiser(context: Context) {
             setAttribute("model", Build.MODEL.take(32))
             setAttribute("ver", "1")
             setAttribute("pin", if (cfg.pinRequired) "1" else "0")
+            if (!cfg.tlsFingerprint.isNullOrBlank()) {
+                setAttribute("tls", "1")
+                setAttribute("fp", cfg.tlsFingerprint.take(16))
+            }
         }
 
         val listener = object : NsdManager.RegistrationListener {

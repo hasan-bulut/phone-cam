@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PhoneCam</string>
+    <string name="subtitle_default">PC Kamera &amp; Ses</string>
+
+    <string name="status_stopped">DURDU</string>
+    <string name="status_live">YAYINDA</string>
+    <string name="status_audio">SES</string>
+    <string name="status_connected">BAĞLI</string>
+    <string name="status_ready">HAZIR</string>
+
+    <string name="perm_title">Kamera ve Mikrofon İzni</string>
+    <string name="perm_body">Telefonu bilgisayarda kamera ve ses kaynağı olarak kullanmak için izin verin.</string>
+    <string name="perm_grant_btn">İzinleri Ver</string>
+    <string name="perm_settings_btn">Uygulama Ayarlarını Aç</string>
+
+    <string name="metric_resolution">Çözünürlük</string>
+    <string name="metric_fps">Kare Hızı</string>
+    <string name="metric_bitrate">Bit Hızı</string>
+    <string name="metric_battery_temp">Pil / Sıcaklık</string>
+    <string name="metric_off">Kapalı</string>
+    <string name="metric_audio_only">Sadece Ses</string>
+    <string name="summary_lenses">%1$d Lens · %2$s · %3$d FPS</string>
+
+    <string name="connected_pc_label">Bağlı Bilgisayar</string>
+    <string name="disconnect_btn">Kes</string>
+
+    <string name="wifi_title">Wi-Fi Bağlantısı</string>
+    <string name="wifi_subtitle">Aynı ağda otomatik algılanır (TLS Şifreli)</string>
+    <string name="wifi_not_connected">Wi-Fi bağlı değil</string>
+    <string name="wifi_ip_copied">IP adresi kopyalandı</string>
+    <string name="refresh_cd">Yenile</string>
+    <string name="copy_cd">Kopyala</string>
+    <string name="scan_qr_btn">PC QR Kodunu Tara</string>
+
+    <string name="pin_title">Bağlantı PIN Şifresi</string>
+    <string name="pin_disabled">Şifresiz bağlantı</string>
+    <string name="pin_new_cd">Yeni PIN üret</string>
+
+    <string name="usb_title">USB Kablo Bağlantısı</string>
+    <string name="usb_hint">En düşük gecikmeli 4K/8K görüntü için USB kabloyla bağlayıp bilgisayar uygulamasından Bağlan\'a tıklayın.</string>
+
+    <string name="btn_start_service">Servisi Başlat</string>
+    <string name="btn_dim">Karart</string>
+    <string name="btn_stop">Kapat</string>
+
+    <string name="blackout_audio_live">● Ses Yayında</string>
+    <string name="blackout_ready">PhoneCam Hazır</string>
+    <string name="blackout_tap_to_wake">Ekranı açmak için dokunun</string>
+
+    <string name="qr_title">PC QR Kodunu Okutun</string>
+    <string name="qr_hint">Kamerayı PhoneCam Masaüstü ekranındaki QR koda tutun.\nOdaklamak için ekrana dokunun.</string>
+    <string name="qr_torch_cd">Fener</string>
+    <string name="qr_close_cd">Kapat</string>
+    <string name="qr_opening_camera">Kamera açılıyor...</string>
+    <string name="qr_searching">QR kodu aranıyor...</string>
+    <string name="qr_connecting">QR okundu! PC\'ye bağlanılıyor (%1$s)...</string>
+    <string name="qr_invalid">Bu QR kod PhoneCam PC\'ye ait değil</string>
+    <string name="qr_camera_not_found">Kamera bulunamadı: %1$s</string>
+    <string name="qr_camera_info_error">Kamera bilgisi okunamadı: %1$s</string>
+    <string name="qr_surface_error">Kamera yüzeyi hazırlanamadı</string>
+    <string name="qr_session_failed">Kamera oturumu başlatılamadı</string>
+    <string name="qr_session_error">Kamera oturumu hatası: %1$s</string>
+    <string name="qr_camera_disconnected">Kamera bağlantısı kesildi</string>
+    <string name="qr_camera_open_error">Kamera açılamadı (hata %1$d)</string>
+    <string name="qr_permission_error">Kamera izni/açılış hatası: %1$s</string>
+
+    <string name="notif_channel_name">PhoneCam Yayın Servisi</string>
+    <string name="notif_channel_desc">Telefon kamerasının ve mikrofonunun bilgisayara aktarımı</string>
+    <string name="notif_ready">PhoneCam hazır — bağlantı bekleniyor</string>
+    <string name="notif_connected">Bilgisayara bağlı (%1$s)</string>
+    <string name="notif_connected_simple">Bilgisayara bağlı</string>
+    <string name="notif_streaming_video">Yayında: %1$d×%2$d · %3$d FPS</string>
+    <string name="notif_streaming_audio">Yalnızca Mikrofon Yayında</string>
+    <string name="notif_active">PhoneCam Aktif</string>
+    <string name="notif_mic_active">PhoneCam Mikrofon Aktif</string>
+    <string name="notif_stop_action">Kapat</string>
+
+    <string name="remote_usb">USB Kablo</string>
+    <string name="remote_pc">Bilgisayar</string>
+    <string name="err_server_start">Bağlantı servisi başlatılamadı (port %1$d): %2$s</string>
+    <string name="err_no_camera">Telefonda kullanılabilir kamera bulunamadı.</string>
+    <string name="err_stream_start">Video yayını başlatılamadı</string>
+    <string name="err_audio_permission">Mikrofon izni verilmemiş. Telefon ayarlarından izin verin.</string>
+    <string name="err_audio_start">Telefon mikrofonu başlatılamadı (başka bir uygulama kullanıyor olabilir).</string>
+    <string name="err_qr_connect_failed">QR ile PC\'ye bağlanılamadı (%1$s). Wi-Fi ve Windows Güvenlik Duvarı\'nı kontrol edin.</string>
+    <string name="err_qr_tls_mismatch">Güvenlik uyarısı: PC TLS sertifika parmak izi QR koduyla eşleşmedi.</string>
+    <string name="err_cam_read">Kamera okunamadı (%1$s): %2$s</string>
+    <string name="err_cam_disconnected">Kamera bağlantısı kesildi.</string>
+    <string name="err_cam_open_code">Kamera açılamadı (kod: %1$d)</string>
+    <string name="err_cam_open_generic">Kamera açılamadı</string>
+    <string name="err_cam_open_timeout">Kamera açılışı zaman aşımına uğradı</string>
+    <string name="err_cam_session_config">Seçilen çözünürlük/FPS için kamera oturumu başlatılamadı.</string>
+    <string name="err_cam_session_generic">Kamera oturumu hatası</string>
+</resources>
