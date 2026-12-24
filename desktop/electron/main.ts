@@ -388,11 +388,12 @@ function setupIpc() {
 
   ipcMain.handle('rec:status', () => recorderManager.getStatus());
 
-  ipcMain.handle('rec:start', () => {
+  ipcMain.handle('rec:start', async () => {
     if (!phoneClient.isConnected()) {
       return {
         ...recorderManager.getStatus(),
         recording: false,
+        errorCode: 'ERR_RECORD_NO_PHONE',
         error: 'Kayıt başlatmak için bağlı bir telefon yayını gereklidir.',
       };
     }
@@ -400,12 +401,15 @@ function setupIpc() {
       return {
         ...recorderManager.getStatus(),
         recording: false,
+        errorCode: 'ERR_RECORD_CAMERA_OFF',
         error: 'Kamera kapalıyken video kaydı başlatılamaz.',
       };
     }
     const fps = currentSettings?.fps || 30;
     const codec: 'h264' | 'hevc' = currentSettings?.codec === 'hevc' ? 'hevc' : 'h264';
-    const st = recorderManager.startRecording({ fps, codec });
+    const includeAudio = Boolean(currentSettings?.audioEnabled);
+    const audioChannels = currentSettings?.audioChannels === 2 ? 2 : 1;
+    const st = await recorderManager.startRecording({ fps, codec, includeAudio, audioChannels });
     if (st.recording) {
       phoneClient.requestKeyframe();
     }

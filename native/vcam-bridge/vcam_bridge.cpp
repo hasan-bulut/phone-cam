@@ -98,6 +98,7 @@ static bool spawnFfmpegDecoder(
     const std::wstring& ffmpegPath,
     const std::wstring& codec,
     const std::wstring& vf,
+    const std::wstring& hwaccel,
     FfmpegChild& out
 ) {
     SECURITY_ATTRIBUTES sa{};
@@ -129,6 +130,8 @@ static bool spawnFfmpegDecoder(
         SetInformationJobObject(hJob, JobObjectExtendedLimitInformation, &jeli, sizeof(jeli));
     }
 
+    const bool useHwAccel = !hwaccel.empty() && hwaccel != L"none";
+
     std::vector<std::wstring> args = {
         ffmpegPath,
         L"-hide_banner",
@@ -137,11 +140,20 @@ static bool spawnFfmpegDecoder(
         L"-probesize", L"262144",
         L"-analyzeduration", L"0",
         L"-fpsprobesize", L"0",
-        L"-thread_type", L"slice",
-        L"-threads", L"4",
-        L"-f", (codec == L"hevc" ? L"hevc" : L"h264"),
-        L"-i", L"pipe:0",
     };
+    if (useHwAccel) {
+        args.push_back(L"-hwaccel");
+        args.push_back(hwaccel);
+    } else {
+        args.push_back(L"-thread_type");
+        args.push_back(L"slice");
+        args.push_back(L"-threads");
+        args.push_back(L"4");
+    }
+    args.push_back(L"-f");
+    args.push_back(codec == L"hevc" ? L"hevc" : L"h264");
+    args.push_back(L"-i");
+    args.push_back(L"pipe:0");
     if (!vf.empty()) {
         args.push_back(L"-vf");
         args.push_back(vf);
@@ -210,7 +222,9 @@ static bool spawnFfmpegDecoder(
 // Native PhoneCam Camera Driver Writer (PhoneCamVideoShm_v1, YUY2)
 // Fixed-capacity 3-slot 4K mapping so live resolution changes never fail MapViewOfFile.
 // ============================================================================
-static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uint32_t fps) {
+static constexpr int EXIT_CODE_HWACCEL_FAILED = 12;
+
+static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uint32_t fps, bool usedHwAccel) {
     width  &= ~1U;
     height &= ~1U;
     if (width < 64 || height < 64 || width > PHONECAM_VIDEO_MAX_W || height > PHONECAM_VIDEO_MAX_H) {
@@ -255,6 +269,7 @@ static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uin
     MemoryBarrier();
 
     std::vector<uint8_t> frameBuf(frameBytes);
+    uint64_t framesWritten = 0;
 
     while (g_running) {
         if (!readExactHandle(hIn, frameBuf.data(), frameBytes)) {
@@ -282,6 +297,7 @@ static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uin
         hdr->writeSeq        = nextSeq;
         hdr->state           = 1;
         MemoryBarrier();
+        framesWritten++;
     }
 
     // Only clear state if a newer vcam-bridge instance has not already taken over SHM
@@ -291,6 +307,9 @@ static int runPhoneCamVideoMode(HANDLE hIn, uint32_t width, uint32_t height, uin
         MemoryBarrier();
     }
     videoShm.close();
+    if (usedHwAccel && framesWritten == 0 && g_running) {
+        return EXIT_CODE_HWACCEL_FAILED;
+    }
     return 0;
 }
 
@@ -416,6 +435,7 @@ int wmain(int argc, wchar_t** argv) {
     std::wstring ffmpegPath;
     std::wstring codec = L"h264";
     std::wstring vf;
+    std::wstring hwaccel = L"none";
     uint32_t width = 1920;
     uint32_t height = 1080;
     uint32_t fps = 30;
@@ -428,6 +448,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (arg == L"--ffmpeg" && i + 1 < argc) ffmpegPath = argv[++i];
         else if (arg == L"--codec" && i + 1 < argc) codec = argv[++i];
         else if (arg == L"--vf" && i + 1 < argc) vf = argv[++i];
+        else if (arg == L"--hwaccel" && i + 1 < argc) hwaccel = argv[++i];
         else if (arg == L"--width" && i + 1 < argc) width = static_cast<uint32_t>(_wtoi(argv[++i]));
         else if (arg == L"--height" && i + 1 < argc) height = static_cast<uint32_t>(_wtoi(argv[++i]));
         else if (arg == L"--fps" && i + 1 < argc) fps = static_cast<uint32_t>(_wtoi(argv[++i]));
@@ -452,14 +473,15 @@ int wmain(int argc, wchar_t** argv) {
 
     FfmpegChild ffChild;
     HANDLE hFrameIn = hStdIn;
+    const bool usedHwAccel = !ffmpegPath.empty() && !hwaccel.empty() && hwaccel != L"none";
     if (!ffmpegPath.empty()) {
-        if (!spawnFfmpegDecoder(ffmpegPath, codec, vf, ffChild)) {
+        if (!spawnFfmpegDecoder(ffmpegPath, codec, vf, hwaccel, ffChild)) {
             return 9;
         }
         hFrameIn = ffChild.hPipeRead;
     }
 
-    const int rc = runPhoneCamVideoMode(hFrameIn, width, height, fps);
+    const int rc = runPhoneCamVideoMode(hFrameIn, width, height, fps, usedHwAccel);
     ffChild.close();
     return rc;
 }

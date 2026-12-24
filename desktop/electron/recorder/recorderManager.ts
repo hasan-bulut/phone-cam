@@ -1,30 +1,76 @@
 import { ChildProcess, spawn } from 'child_process';
 import fs from 'fs';
+import net from 'net';
 import os from 'os';
 import path from 'path';
 import { EventEmitter } from 'events';
-import { RecordingStatus } from '../sharedTypes';
+import { ErrorCode, RecordingStatus } from '../sharedTypes';
+import { ToolManager } from '../tools/toolManager';
+
+export interface StartRecordingOptions {
+  fps: number;
+  codec: 'h264' | 'hevc';
+  includeAudio?: boolean;
+  audioChannels?: number;
+}
+
+function adaptPcmChannels(data: Buffer, inChannels: number, outChannels: number): Buffer {
+  if (inChannels === outChannels) return data;
+  if (inChannels === 1 && outChannels === 2) {
+    const samples = Math.floor(data.length / 2);
+    const out = Buffer.allocUnsafe(samples * 4);
+    for (let i = 0; i < samples; i++) {
+      const s = data.readInt16LE(i * 2);
+      out.writeInt16LE(s, i * 4);
+      out.writeInt16LE(s, i * 4 + 2);
+    }
+    return out;
+  }
+  if (inChannels === 2 && outChannels === 1) {
+    const frames = Math.floor(data.length / 4);
+    const out = Buffer.allocUnsafe(frames * 2);
+    for (let i = 0; i < frames; i++) {
+      const l = data.readInt16LE(i * 4);
+      const r = data.readInt16LE(i * 4 + 2);
+      out.writeInt16LE((l + r) >> 1, i * 2);
+    }
+    return out;
+  }
+  return data;
+}
 
 export class RecorderManager extends EventEmitter {
   private ffmpegProc: ChildProcess | null = null;
+  private audioPipeServer: net.Server | null = null;
+  private audioPipeSocket: net.Socket | null = null;
+  private audioPrimeTimer: NodeJS.Timeout | null = null;
+  private audioKeepaliveTimer: NodeJS.Timeout | null = null;
+  private lastAudioFeedMs = 0;
+  private pendingAudioChunks: Buffer[] = [];
+  private pipeSeq = 0;
   private stoppingPromise: Promise<RecordingStatus> | null = null;
   private statusTimer: NodeJS.Timeout | null = null;
   private startTimeMs = 0;
   private cachedConfigNal: Buffer | null = null;
   private cachedConfigCodec: 'h264' | 'hevc' | null = null;
   private activeCodec: 'h264' | 'hevc' = 'h264';
+  private activeIncludeAudio = false;
+  private activeAudioChannels = 1;
   private waitingForKeyframe = true;
   private status: RecordingStatus = {
     recording: false,
     durationSec: 0,
     sizeBytes: 0,
+    hasAudio: false,
   };
 
-  constructor(private resourcesPath: string) {
+  constructor(private resourcesPath: string, private toolManager?: ToolManager) {
     super();
   }
 
   private resolveFfmpeg(): string {
+    const managed = this.toolManager?.resolveFfmpegPath();
+    if (managed) return managed;
     const candidates = [
       path.join(this.resourcesPath, 'bin', 'ffmpeg.exe'),
       path.resolve(__dirname, '..', '..', '..', 'native', 'vcam-bridge', 'bin', 'ffmpeg.exe'),
@@ -73,24 +119,65 @@ export class RecorderManager extends EventEmitter {
     this.waitingForKeyframe = true;
   }
 
-  startRecording(opts: { fps: number; codec: 'h264' | 'hevc' }): RecordingStatus {
+  async startRecording(opts: StartRecordingOptions): Promise<RecordingStatus> {
     if (this.status.recording) return this.getStatus();
 
     const outPath = this.buildUniqueMediaPath('PhoneCam', 'mp4');
     this.activeCodec = opts.codec === 'hevc' ? 'hevc' : 'h264';
+    const wantAudio = Boolean(opts.includeAudio) && process.platform === 'win32';
+    const audioChannels = opts.audioChannels === 2 ? 2 : 1;
+    this.activeIncludeAudio = wantAudio;
+    this.activeAudioChannels = audioChannels;
+    this.pendingAudioChunks = [];
+    this.lastAudioFeedMs = 0;
 
-    // Zero-copy remux: direct H.264/HEVC stream into fragmented MP4 (safe even if power lost!)
-    const args = [
-      '-hide_banner',
-      '-loglevel', 'error',
-      '-r', String(Math.max(15, opts.fps)),
-      '-f', opts.codec === 'hevc' ? 'hevc' : 'h264',
-      '-i', 'pipe:0',
-      '-c:v', 'copy',
-      '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
-      '-y',
-      outPath,
-    ];
+    let audioPipeName: string | null = null;
+    if (wantAudio) {
+      audioPipeName = `\\\\.\\pipe\\phonecam-rec-audio-${process.pid}-${++this.pipeSeq}`;
+      try {
+        await this.openAudioPipeServer(audioPipeName);
+      } catch (err) {
+        console.warn('[Recorder] Audio named pipe failed, falling back to video-only:', err);
+        this.closeAudioPipe();
+        audioPipeName = null;
+        this.activeIncludeAudio = false;
+      }
+    }
+
+    // Zero-copy video remux (+ optional 48 kHz PCM -> AAC 192 kbps audio over Windows Named Pipe)
+    const args: string[] = audioPipeName
+      ? [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-use_wallclock_as_timestamps', '1',
+          '-f', this.activeCodec,
+          '-i', 'pipe:0',
+          '-thread_queue_size', '512',
+          '-use_wallclock_as_timestamps', '1',
+          '-f', 's16le',
+          '-ar', '48000',
+          '-ac', String(audioChannels),
+          '-i', audioPipeName,
+          '-map', '0:v:0',
+          '-map', '1:a:0',
+          '-c:v', 'copy',
+          '-c:a', 'aac',
+          '-b:a', '192k',
+          '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+          '-y',
+          outPath,
+        ]
+      : [
+          '-hide_banner',
+          '-loglevel', 'error',
+          '-r', String(Math.max(15, opts.fps)),
+          '-f', this.activeCodec,
+          '-i', 'pipe:0',
+          '-c:v', 'copy',
+          '-movflags', '+frag_keyframe+empty_moov+default_base_moof',
+          '-y',
+          outPath,
+        ];
 
     try {
       const proc = spawn(this.resolveFfmpeg(), args, {
@@ -103,11 +190,12 @@ export class RecorderManager extends EventEmitter {
       proc.on('error', (err) => {
         if (this.ffmpegProc === proc) {
           const code = (err as NodeJS.ErrnoException).code;
-          this.status.error =
+          const errorCode: ErrorCode = code === 'ENOENT' ? 'ERR_FFMPEG_MISSING' : 'ERR_FFMPEG_MISSING';
+          const msg =
             code === 'ENOENT'
-              ? 'FFmpeg bulunamadı. MP4 kayıt için ffmpeg.exe dosyasını PATH veya bin/ klasörüne ekleyin.'
+              ? 'FFmpeg bulunamadı. MP4 kayıt için ffmpeg.exe dosyasını kurun.'
               : `FFmpeg başlatılamadı: ${err.message}`;
-          this.cleanupState(this.status.error);
+          this.cleanupState(msg, errorCode);
         }
       });
 
@@ -130,8 +218,27 @@ export class RecorderManager extends EventEmitter {
         filePath: outPath,
         durationSec: 0,
         sizeBytes: 0,
+        hasAudio: Boolean(audioPipeName),
+        errorCode: undefined,
         error: undefined,
       };
+
+      if (audioPipeName) {
+        // If phone mic is temporarily silent/muted mid-recording, feed 20ms silence keepalive
+        // so FFmpeg's dual-input muxer never blocks waiting for audio timestamps.
+        const silenceChunk = Buffer.alloc(960 * 2 * audioChannels);
+        this.audioKeepaliveTimer = setInterval(() => {
+          if (!this.status.recording || this.waitingForKeyframe) return;
+          if (!this.audioPipeSocket || !this.audioPipeSocket.writable) return;
+          if (Date.now() - this.lastAudioFeedMs > 120) {
+            try {
+              this.audioPipeSocket.write(silenceChunk);
+            } catch {
+              // ignore
+            }
+          }
+        }, 40);
+      }
 
       this.statusTimer = setInterval(() => {
         if (!this.status.recording) return;
@@ -153,16 +260,113 @@ export class RecorderManager extends EventEmitter {
 
       this.emit('status', this.getStatus());
     } catch (err) {
+      this.closeAudioPipe();
       this.status = {
         recording: false,
         durationSec: 0,
         sizeBytes: 0,
+        hasAudio: false,
+        errorCode: 'ERR_FFMPEG_MISSING',
         error: err instanceof Error ? err.message : String(err),
       };
       this.emit('status', this.getStatus());
     }
 
     return this.getStatus();
+  }
+
+  private openAudioPipeServer(pipeName: string): Promise<void> {
+    this.closeAudioPipe();
+    return new Promise((resolve, reject) => {
+      const server = net.createServer((socket) => {
+        if (this.audioPipeSocket) {
+          socket.destroy();
+          return;
+        }
+        this.audioPipeSocket = socket;
+        socket.on('error', () => {});
+
+        // Flush any buffered initial PCM chunks immediately once FFmpeg opens the audio pipe
+        if (this.pendingAudioChunks.length > 0) {
+          for (const chunk of this.pendingAudioChunks) {
+            try {
+              socket.write(chunk);
+            } catch {
+              break;
+            }
+          }
+          this.pendingAudioChunks = [];
+          this.lastAudioFeedMs = Date.now();
+        } else {
+          // Prime pipe with 20ms silence if no mic chunk arrived within 150ms so FFmpeg probe never stalls
+          this.audioPrimeTimer = setTimeout(() => {
+            if (this.audioPipeSocket === socket && socket.writable && this.lastAudioFeedMs === 0) {
+              try {
+                socket.write(Buffer.alloc(960 * 2 * this.activeAudioChannels));
+                this.lastAudioFeedMs = Date.now();
+              } catch {
+                // ignore
+              }
+            }
+          }, 150);
+        }
+      });
+
+      this.audioPipeServer = server;
+      server.once('error', (err) => reject(err));
+      server.listen(pipeName, () => {
+        server.on('error', () => {});
+        resolve();
+      });
+    });
+  }
+
+  private closeAudioPipe() {
+    if (this.audioPrimeTimer) {
+      clearTimeout(this.audioPrimeTimer);
+      this.audioPrimeTimer = null;
+    }
+    if (this.audioKeepaliveTimer) {
+      clearInterval(this.audioKeepaliveTimer);
+      this.audioKeepaliveTimer = null;
+    }
+    if (this.audioPipeSocket) {
+      try {
+        this.audioPipeSocket.end();
+      } catch {
+        // ignore
+      }
+      this.audioPipeSocket = null;
+    }
+    if (this.audioPipeServer) {
+      try {
+        this.audioPipeServer.close();
+      } catch {
+        // ignore
+      }
+      this.audioPipeServer = null;
+    }
+    this.pendingAudioChunks = [];
+  }
+
+  feedAudioPacket(flags: number, data: Buffer) {
+    if (!this.status.recording || !this.activeIncludeAudio) return;
+    if (this.waitingForKeyframe) return;
+
+    const inChannels = (flags & 0x01) !== 0 ? 2 : 1;
+    const pcm = adaptPcmChannels(data, inChannels, this.activeAudioChannels);
+
+    if (this.audioPipeSocket && this.audioPipeSocket.writable) {
+      this.lastAudioFeedMs = Date.now();
+      if (this.audioPipeSocket.writableLength > 512 * 1024) return;
+      try {
+        this.audioPipeSocket.write(pcm);
+      } catch {
+        // ignore
+      }
+    } else if (this.pendingAudioChunks.length < 30) {
+      this.pendingAudioChunks.push(Buffer.from(pcm));
+    }
   }
 
   feedVideoPacket(flags: number, data: Buffer) {
@@ -236,12 +440,23 @@ export class RecorderManager extends EventEmitter {
           // ignore
         }
         done();
-      }, 2500);
+      }, 3000);
 
       proc.once('exit', () => {
         clearTimeout(timeout);
         done();
       });
+
+      if (this.audioKeepaliveTimer) {
+        clearInterval(this.audioKeepaliveTimer);
+        this.audioKeepaliveTimer = null;
+      }
+
+      try {
+        this.audioPipeSocket?.end();
+      } catch {
+        // ignore
+      }
 
       try {
         proc.stdin?.end();
@@ -267,11 +482,12 @@ export class RecorderManager extends EventEmitter {
     return outPath;
   }
 
-  private cleanupState(errorMessage?: string) {
+  private cleanupState(errorMessage?: string, errorCode?: ErrorCode) {
     if (this.statusTimer) {
       clearInterval(this.statusTimer);
       this.statusTimer = null;
     }
+    this.closeAudioPipe();
     this.ffmpegProc = null;
     this.waitingForKeyframe = true;
     const finalPath = this.status.filePath;
@@ -291,6 +507,8 @@ export class RecorderManager extends EventEmitter {
       filePath: finalSize > 0 ? finalPath : undefined,
       durationSec: this.status.durationSec,
       sizeBytes: finalSize,
+      hasAudio: this.status.hasAudio,
+      errorCode,
       error: errorMessage,
     };
     this.emit('status', this.getStatus());

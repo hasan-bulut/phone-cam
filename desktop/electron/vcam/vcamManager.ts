@@ -2,7 +2,8 @@ import { ChildProcess, execFile, spawn } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { EventEmitter } from 'events';
-import { VirtualCamStatus } from '../sharedTypes';
+import { ErrorCode, VirtualCamStatus } from '../sharedTypes';
+import { ToolManager } from '../tools/toolManager';
 
 export interface VcamStartOptions {
   width: number;
@@ -11,6 +12,7 @@ export interface VcamStartOptions {
   codec: 'h264' | 'hevc';
   mirrorH?: boolean;
   rotation?: number;
+  hwAccel?: boolean;
 }
 
 const PHONECAM_CAMERA_CLSID = '{7B4E2D91-4A18-4F3C-9E62-8C1D5F3A9001}';
@@ -23,6 +25,9 @@ export class VirtualCamManager extends EventEmitter {
   private bridgeProc: ChildProcess | null = null;
   private cameraDriverFound = false;
   private lastBridgeStderr = '';
+  private startTimestampMs = 0;
+  private hwAccelFailedForStream = false;
+  private lastStartOpts: VcamStartOptions | null = null;
   private lastTransform: { mirrorH: boolean; rotation: number } = {
     mirrorH: false,
     rotation: 0,
@@ -34,6 +39,7 @@ export class VirtualCamManager extends EventEmitter {
     mfCameraInstalled: false,
     driver32Installed: false,
     driverNeedsUpdate: false,
+    hwAccelActive: false,
     width: 1920,
     height: 1080,
     fps: 30,
@@ -43,7 +49,7 @@ export class VirtualCamManager extends EventEmitter {
   private waitingForKeyframe = true;
   private activeCodec: 'h264' | 'hevc' = 'h264';
 
-  constructor(private resourcesPath: string) {
+  constructor(private resourcesPath: string, private toolManager?: ToolManager) {
     super();
     void this.refreshDriverStatus();
   }
@@ -65,6 +71,8 @@ export class VirtualCamManager extends EventEmitter {
   }
 
   private resolveFfmpeg(): string {
+    const managed = this.toolManager?.resolveFfmpegPath();
+    if (managed) return managed;
     const found = this.resolveBinary('ffmpeg.exe', [
       path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WinGet', 'Links', 'ffmpeg.exe'),
       'C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe',
@@ -126,10 +134,15 @@ export class VirtualCamManager extends EventEmitter {
     return this.getStatus();
   }
 
-  async installDriver(): Promise<{ ok: boolean; error?: string; status: VirtualCamStatus }> {
+  async installDriver(): Promise<{ ok: boolean; errorCode?: ErrorCode; error?: string; status: VirtualCamStatus }> {
     const dll64Path = this.resolveDriverDll();
     if (!dll64Path) {
-      return { ok: false, error: 'PhoneCamDevices64.dll sürücü dosyası bulunamadı.', status: this.getStatus() };
+      return {
+        ok: false,
+        errorCode: 'ERR_DRIVER_DLL_MISSING',
+        error: 'PhoneCamDevices64.dll sürücü dosyası bulunamadı.',
+        status: this.getStatus(),
+      };
     }
     const dll32Path = this.resolveDriver32Dll();
     const bridgePath = this.resolveBinary('vcam-bridge.exe');
@@ -144,6 +157,7 @@ export class VirtualCamManager extends EventEmitter {
     if (!ok || !st.driverInstalled) {
       return {
         ok: false,
+        errorCode: 'ERR_DRIVER_INSTALL_FAILED',
         error: 'Sürücü kurulumu tamamlanamadı (Yönetici izni onaylanmamış olabilir).',
         status: st,
       };
@@ -222,6 +236,9 @@ export class VirtualCamManager extends EventEmitter {
           `if ($p64.ExitCode -ne 0) { exit $p64.ExitCode }`,
           `if ((Test-Path $reg32) -and (Test-Path $dst32)) { $p32 = Start-Process -FilePath $reg32 -ArgumentList "/s \`"$dst32\`"" -PassThru -Wait; if ($p32.ExitCode -ne 0) { exit $p32.ExitCode } }`,
           `if (Test-Path $dstBridge) { & $dstBridge --register-mf-vcam; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }`,
+          // Allow reverse QR Wi-Fi pairing on Private/Domain networks only (never Public Wi-Fi)
+          `netsh advfirewall firewall delete rule name="PhoneCam QR Pairing" > $null 2>&1`,
+          `netsh advfirewall firewall add rule name="PhoneCam QR Pairing" dir=in action=allow protocol=TCP localport=9877-9890 profile=private,domain > $null 2>&1`,
           `exit 0`,
         ].join('; ');
       }
@@ -247,6 +264,7 @@ export class VirtualCamManager extends EventEmitter {
     this.cachedConfigNal = null;
     this.cachedConfigCodec = null;
     this.waitingForKeyframe = true;
+    this.hwAccelFailedForStream = false;
   }
 
   updateTransform(transform: { mirrorH: boolean; rotation: number }): boolean {
@@ -261,6 +279,7 @@ export class VirtualCamManager extends EventEmitter {
         height: this.status.height,
         fps: this.status.fps,
         codec: this.activeCodec,
+        hwAccel: this.lastStartOpts?.hwAccel,
         ...this.lastTransform,
       });
       return true;
@@ -269,12 +288,22 @@ export class VirtualCamManager extends EventEmitter {
   }
 
   start(opts: VcamStartOptions): VirtualCamStatus {
+    const streamChanged =
+      !this.lastStartOpts ||
+      this.lastStartOpts.codec !== opts.codec ||
+      this.lastStartOpts.width !== opts.width ||
+      this.lastStartOpts.height !== opts.height;
+    if (streamChanged) {
+      this.hwAccelFailedForStream = false;
+    }
     this.stop();
 
     if (!this.cameraDriverFound) {
       this.status = {
         ...this.status,
         active: false,
+        hwAccelActive: false,
+        errorCode: 'ERR_DRIVER_NOT_INSTALLED',
         error: 'PhoneCam sürücüsü henüz kurulmamış. Tek tıkla "Sürücüyü Kur" butonuna tıklayın.',
       };
       this.emit('status', this.getStatus());
@@ -286,6 +315,8 @@ export class VirtualCamManager extends EventEmitter {
       this.status = {
         ...this.status,
         active: false,
+        hwAccelActive: false,
+        errorCode: 'ERR_VCAM_BRIDGE_MISSING',
         error: 'Sanal kamera bileşeni (vcam-bridge.exe) bulunamadı.',
       };
       this.emit('status', this.getStatus());
@@ -306,7 +337,11 @@ export class VirtualCamManager extends EventEmitter {
     const width = Math.max(320, Math.min(maxW, rawW - (rawW % 2)));
     const height = Math.max(240, Math.min(maxH, rawH - (rawH % 2)));
     const fps = Math.max(15, Math.min(60, opts.fps));
+    const useHwAccel = Boolean(opts.hwAccel) && !this.hwAccelFailedForStream;
+
     this.activeCodec = opts.codec;
+    this.lastStartOpts = { ...opts, width, height, fps };
+    this.startTimestampMs = Date.now();
     this.waitingForKeyframe = true;
     this.lastBridgeStderr = '';
     this.lastTransform = {
@@ -330,6 +365,7 @@ export class VirtualCamManager extends EventEmitter {
       '--fps', String(fps),
       '--ffmpeg', this.resolveFfmpeg(),
       '--codec', opts.codec === 'hevc' ? 'hevc' : 'h264',
+      '--hwaccel', useHwAccel ? 'd3d11va' : 'none',
       '--vf', filters.join(','),
     ];
 
@@ -351,21 +387,37 @@ export class VirtualCamManager extends EventEmitter {
 
       bridge.on('exit', (code) => {
         if (this.bridgeProc === bridge) {
+          const isHwAccelFailure =
+            useHwAccel &&
+            Date.now() - this.startTimestampMs < 6000 &&
+            (code === 12 || /d3d11va|hwaccel|device creation|Cannot load/i.test(this.lastBridgeStderr));
+          if (isHwAccelFailure && this.lastStartOpts) {
+            console.warn('[VCam Bridge] D3D11VA hardware decode unsupported for current stream; falling back to CPU');
+            this.hwAccelFailedForStream = true;
+            const retryOpts = { ...this.lastStartOpts, hwAccel: false };
+            this.start(retryOpts);
+            this.emit('requestKeyframe');
+            return;
+          }
+
+          let errorCode: ErrorCode | undefined;
           let reason: string | undefined;
           if (code === 9 || /Failed to launch FFmpeg/i.test(this.lastBridgeStderr)) {
-            reason = 'FFmpeg bulunamadı. Sanal kamera için ffmpeg.exe dosyasını PATH veya bin/ klasörüne ekleyin.';
-          } else {
-            reason =
-              this.lastBridgeStderr ||
-              (code && code !== 0 ? `Sanal kamera kapandı (kod ${code})` : undefined);
+            errorCode = 'ERR_FFMPEG_MISSING';
+            reason = 'FFmpeg bulunamadı. Sanal kamera için ffmpeg.exe dosyasını kurun.';
+          } else if (code && code !== 0) {
+            errorCode = 'ERR_VCAM_EXITED';
+            reason = this.lastBridgeStderr || `Sanal kamera kapandı (kod ${code})`;
+          } else if (this.lastBridgeStderr) {
+            reason = this.lastBridgeStderr;
           }
-          this.stop(reason);
+          this.stop(reason, errorCode);
         }
       });
 
       bridge.on('error', (err) => {
         if (this.bridgeProc === bridge) {
-          this.stop(`Sanal kamera başlatılamadı: ${err.message}`);
+          this.stop(`Sanal kamera başlatılamadı: ${err.message}`, 'ERR_VCAM_EXITED');
         }
       });
 
@@ -373,9 +425,11 @@ export class VirtualCamManager extends EventEmitter {
       this.status = {
         ...this.status,
         active: true,
+        hwAccelActive: useHwAccel,
         width,
         height,
         fps,
+        errorCode: undefined,
         error: undefined,
       };
 
@@ -384,6 +438,8 @@ export class VirtualCamManager extends EventEmitter {
       this.status = {
         ...this.status,
         active: false,
+        hwAccelActive: false,
+        errorCode: 'ERR_VCAM_EXITED',
         error: err instanceof Error ? err.message : String(err),
       };
       this.emit('status', this.getStatus());
@@ -414,6 +470,7 @@ export class VirtualCamManager extends EventEmitter {
         height: this.status.height,
         fps: this.status.fps,
         codec: packetCodec,
+        hwAccel: this.lastStartOpts?.hwAccel,
         ...this.lastTransform,
       });
       if (!this.status.active || !this.bridgeProc?.stdin?.writable) return;
@@ -449,7 +506,7 @@ export class VirtualCamManager extends EventEmitter {
     }
   }
 
-  stop(errorMessage?: string): VirtualCamStatus {
+  stop(errorMessage?: string, errorCode?: ErrorCode): VirtualCamStatus {
     const br = this.bridgeProc;
     this.bridgeProc = null;
     this.waitingForKeyframe = true;
@@ -475,6 +532,8 @@ export class VirtualCamManager extends EventEmitter {
     this.status = {
       ...this.status,
       active: false,
+      hwAccelActive: false,
+      errorCode,
       error: errorMessage,
     };
     this.emit('status', this.getStatus());
